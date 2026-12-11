@@ -1,0 +1,5 @@
+/lloggo
+/bin/
+*.test
+*.out
+coverage.txt

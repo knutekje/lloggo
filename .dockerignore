@@ -1,0 +1,10 @@
+.git
+.github
+deploy
+*.md
+*.test
+*.out
+coverage.txt
+/bin
+/lloggo
+**/testdata/fuzz
