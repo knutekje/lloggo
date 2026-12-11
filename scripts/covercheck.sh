@@ -7,6 +7,7 @@ set -eu
 FLOORS="
 ./internal/protocol 90
 ./internal/broker 90
+./internal/storage 85
 ./internal/server 85
 ./internal/config 90
 ./internal/metrics 90

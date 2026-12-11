@@ -34,13 +34,13 @@ jobs:
           curl -sf localhost:9090/metrics | grep -q '^lloggo_connections 0'
           sleep 12
           test "$(docker inspect -f '{{.State.Health.Status}}' lloggo)" = healthy
-          test "$(docker export lloggo | tar -t | grep -vE '^(dev|proc|sys|etc)/|^\.dockerenv$' | tr '\n' ' ')" = "lloggo "
+          test "$(docker export lloggo | tar -t | grep -vE '^(dev|proc|sys|etc)/|^\.dockerenv$' | tr '\n' ' ')" = "data/ lloggo "
           docker stop -t 5 lloggo
       - name: Image has no shell
         run: "! docker run --rm --entrypoint sh lloggo:ci -c true"
 
   load:
-    # Resource-budget benchmark: 2000 topics x 1 msg/s, <= 2 GB RAM and ~1 GHz CPU.
+    # Resource-budget benchmark: 2000 topics x 1 msg/s, single-node share of the 2 GB / ~1 GHz whole-deployment budget (0.15 core, 640 MB).
     if: github.event_name == 'schedule' || contains(github.event.head_commit.message, '[load]')
     runs-on: ubuntu-latest
     steps:

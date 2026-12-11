@@ -65,11 +65,14 @@ func value(t *testing.T, fams map[string]*dto.MetricFamily, name string, want ma
 
 func TestZeroStateExportsAllSeries(t *testing.T) {
 	env := testutil.StartServer(t, server.Config{})
-	fams := gather(t, metrics.NewRegistry(env.Broker, env.Server))
+	fams := gather(t, metrics.NewRegistry(env.Broker, env.Server, env.Store))
 	for _, name := range []string{
 		"lloggo_connections", "lloggo_connections_accepted_total", "lloggo_topics", "lloggo_subscriptions",
 		"lloggo_messages_published_total", "lloggo_published_bytes_total", "lloggo_messages_delivered_total",
-		"lloggo_slow_consumer_drops_total",
+		"lloggo_subscription_lag_messages", "lloggo_subscription_lag_max_messages",
+		"lloggo_storage_appends_total", "lloggo_storage_append_bytes_total", "lloggo_storage_commit_batches_total",
+		"lloggo_storage_topic_fsyncs_total", "lloggo_storage_flush_errors_total", "lloggo_storage_failed",
+		"lloggo_storage_pending_bytes",
 	} {
 		if v := value(t, fams, name, nil); v != 0 {
 			t.Errorf("%s = %v at start", name, v)
@@ -85,7 +88,7 @@ func TestZeroStateExportsAllSeries(t *testing.T) {
 
 func TestCountersReflectTraffic(t *testing.T) {
 	env := testutil.StartServer(t, server.Config{})
-	reg := metrics.NewRegistry(env.Broker, env.Server)
+	reg := metrics.NewRegistry(env.Broker, env.Server, env.Store)
 
 	sub1, sub2, pub := testutil.Dial(t, env.Addr), testutil.Dial(t, env.Addr), testutil.Dial(t, env.Addr)
 	sub1.Subscribe("a")
@@ -136,21 +139,34 @@ func TestCountersReflectTraffic(t *testing.T) {
 	}
 }
 
-func TestSlowConsumerDropsAreCounted(t *testing.T) {
-	env := testutil.StartServer(t, server.Config{SubscriberBuffer: 1})
+func TestStorageMetricsReflectDurableWrites(t *testing.T) {
+	env := testutil.StartServer(t, server.Config{})
 	c := testutil.Dial(t, env.Addr)
-	c.Subscribe("t")
-	for env.Broker.SubscriberCount("t") > 0 {
-		env.Broker.Publish("t", []byte("x"))
+	for i := 0; i < 5; i++ {
+		c.Publish("t", []byte("1234"))
 	}
-	if v := value(t, gather(t, metrics.NewRegistry(env.Broker, env.Server)), "lloggo_slow_consumer_drops_total", nil); v != 1 {
-		t.Fatalf("drops = %v, want 1", v)
+	f := gather(t, metrics.NewRegistry(env.Broker, env.Server, env.Store))
+	if v := value(t, f, "lloggo_storage_appends_total", nil); v != 5 {
+		t.Errorf("appends = %v", v)
+	}
+	if v := value(t, f, "lloggo_storage_append_bytes_total", nil); v < 20 {
+		t.Errorf("bytes = %v", v)
+	}
+	if v := value(t, f, "lloggo_storage_commit_batches_total", nil); v < 1 || v > 5 {
+		t.Errorf("batches = %v", v)
+	}
+	h := f["lloggo_storage_journal_fsync_seconds"]
+	if h == nil || h.Metric[0].Histogram.GetSampleCount() < 1 {
+		t.Errorf("fsync histogram missing or empty: %v", h)
+	}
+	if v := value(t, f, "lloggo_storage_failed", nil); v != 0 {
+		t.Errorf("failed = %v", v)
 	}
 }
 
 func TestRuntimeCollectorsRegistered(t *testing.T) {
 	env := testutil.StartServer(t, server.Config{})
-	fams := gather(t, metrics.NewRegistry(env.Broker, env.Server))
+	fams := gather(t, metrics.NewRegistry(env.Broker, env.Server, env.Store))
 	for _, name := range []string{"go_goroutines", "go_memstats_heap_inuse_bytes", "go_gc_duration_seconds"} {
 		if fams[name] == nil {
 			t.Errorf("missing %s", name)
@@ -166,7 +182,7 @@ func TestErrorCodeLabel(t *testing.T) {
 
 func TestMetricsAreLowCardinality(t *testing.T) {
 	env := testutil.StartServer(t, server.Config{})
-	reg := metrics.NewRegistry(env.Broker, env.Server)
+	reg := metrics.NewRegistry(env.Broker, env.Server, env.Store)
 	c := testutil.Dial(t, env.Addr)
 	before := seriesCount(t, reg)
 	for i := 0; i < 500; i++ { // 500 distinct topics must not create 500 series
@@ -218,7 +234,7 @@ func TestDashboardOnlyUsesExportedMetrics(t *testing.T) {
 	c.Subscribe("t")
 	c.Publish("t", nil)
 	c.Call(protocol.Command(0x55), nil) // make an error series exist
-	fams := gather(t, metrics.NewRegistry(env.Broker, env.Server))
+	fams := gather(t, metrics.NewRegistry(env.Broker, env.Server, env.Store))
 
 	tok := regexp.MustCompile(`\b(lloggo_[a-z_]+|go_[a-z_]+|process_[a-z_]+)\b`)
 	queried := 0
@@ -237,6 +253,10 @@ func TestDashboardOnlyUsesExportedMetrics(t *testing.T) {
 			for _, name := range names {
 				queried++
 				if fams[name] != nil {
+					continue
+				}
+				// Histogram series are queried as name_bucket/_sum/_count.
+				if base := regexp.MustCompile(`_(bucket|sum|count)$`).ReplaceAllString(name, ""); fams[base] != nil {
 					continue
 				}
 				// process_* is not available on every OS; lloggo_* and go_* always are.

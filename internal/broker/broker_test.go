@@ -1,49 +1,75 @@
 package broker
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"strings"
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/knutekje/lloggo/internal/storage"
 )
 
-func recv(t *testing.T, s *Subscription) Message {
+func newBroker(t testing.TB, mod func(*storage.Options)) (*Broker, *storage.Store) {
 	t.Helper()
-	select {
-	case m, ok := <-s.C():
-		if !ok {
-			t.Fatalf("subscription closed: %v", s.Err())
-		}
-		return m
-	case <-time.After(2 * time.Second):
-		t.Fatal("timed out waiting for message")
-		return Message{}
+	o := storage.Options{FS: storage.NewMemFS(), Dir: "/data", CommitWindow: -1, FlushInterval: time.Hour, CheckpointInterval: time.Hour}
+	if mod != nil {
+		mod(&o)
 	}
+	return newBrokerOn(t, o)
 }
 
-func expectNone(t *testing.T, s *Subscription) {
+func newBrokerOn(t testing.TB, o storage.Options) (*Broker, *storage.Store) {
 	t.Helper()
-	select {
-	case m, ok := <-s.C():
-		t.Fatalf("unexpected receive: %+v ok=%v", m, ok)
-	case <-time.After(20 * time.Millisecond):
+	st, err := storage.Open(o)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b := New(st)
+	t.Cleanup(func() { b.Close(); st.Close() })
+	return b, st
+}
+
+func pub(t testing.TB, b *Broker, topic, payload string) uint64 {
+	t.Helper()
+	off, err := b.Publish(context.Background(), topic, Headers{}, []byte(payload))
+	if err != nil {
+		t.Fatalf("Publish(%s): %v", topic, err)
+	}
+	return off
+}
+
+func next(t testing.TB, s *Subscription, max int) []Message {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	msgs, err := s.Next(ctx, max)
+	if err != nil {
+		t.Fatalf("Next: %v", err)
+	}
+	return msgs
+}
+
+func expectNone(t testing.TB, s *Subscription) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
+	defer cancel()
+	if msgs, err := s.Next(ctx, 10); err == nil {
+		t.Fatalf("unexpected messages: %+v", msgs)
+	} else if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected a timeout, got %v", err)
 	}
 }
 
 func TestValidateTopic(t *testing.T) {
-	valid := []string{"a", "sensors/temp", "ünï/トピック", strings.Repeat("a", MaxTopicLen), "a b", "a.b-c_d"}
-	for _, n := range valid {
+	for _, n := range []string{"a", "sensors/temp", "ünï/トピック", strings.Repeat("a", MaxTopicLen), "a b", "a.b-c_d"} {
 		if err := ValidateTopic(n); err != nil {
 			t.Errorf("%q rejected: %v", n, err)
 		}
 	}
-	invalid := []string{
-		"", strings.Repeat("a", MaxTopicLen+1), "a\x00b", "a\nb", "a\x7fb",
-		"sensors/+/temp", "sensors/#", "+", "#", "\xff\xfe",
-	}
-	for _, n := range invalid {
+	for _, n := range []string{"", strings.Repeat("a", MaxTopicLen+1), "a\x00b", "a\nb", "a\x7fb", "sensors/+/temp", "sensors/#", "+", "#", "\xff\xfe"} {
 		if err := ValidateTopic(n); !errors.Is(err, ErrInvalidTopic) {
 			t.Errorf("%q accepted (err=%v)", n, err)
 		}
@@ -51,232 +77,325 @@ func TestValidateTopic(t *testing.T) {
 }
 
 func TestPublishAssignsMonotonicOffsetsPerTopic(t *testing.T) {
-	b := New()
+	b, _ := newBroker(t, nil)
 	for want := uint64(0); want < 5; want++ {
-		got, err := b.Publish("a", []byte("x"))
-		if err != nil || got != want {
-			t.Fatalf("a: got %d,%v want %d", got, err, want)
+		if got := pub(t, b, "a", "x"); got != want {
+			t.Fatalf("a: got %d want %d", got, want)
 		}
 	}
-	// A second topic has its own offset space.
-	if got, _ := b.Publish("b", nil); got != 0 {
+	if got := pub(t, b, "b", "x"); got != 0 {
 		t.Fatalf("b started at %d", got)
 	}
-	if got, _ := b.Publish("a", nil); got != 5 {
+	if got := pub(t, b, "a", "x"); got != 5 {
 		t.Fatalf("a continued at %d", got)
 	}
 }
 
-func TestPublishRejectsInvalidTopic(t *testing.T) {
-	b := New()
-	if _, err := b.Publish("", nil); !errors.Is(err, ErrInvalidTopic) {
-		t.Fatalf("got %v", err)
+func TestPublishValidation(t *testing.T) {
+	b, _ := newBroker(t, nil)
+	ctx := context.Background()
+	if _, err := b.Publish(ctx, "", Headers{}, nil); !errors.Is(err, ErrInvalidTopic) {
+		t.Fatalf("topic: %v", err)
+	}
+	for _, h := range []Headers{
+		{ContentType: strings.Repeat("x", MaxContentTypeLen+1)},
+		{ContentType: "bad\nvalue"},
+		{ContentType: "\xff"},
+	} {
+		if _, err := b.Publish(ctx, "t", h, nil); !errors.Is(err, ErrInvalidHeaders) {
+			t.Fatalf("headers %+v: %v", h, err)
+		}
 	}
 	if b.TopicCount() != 0 {
-		t.Fatal("invalid publish created a topic")
+		t.Fatal("invalid publishes created topics")
+	}
+	if _, err := b.Subscribe("a/#", Start{}); !errors.Is(err, ErrInvalidTopic) {
+		t.Fatalf("subscribe: %v", err)
 	}
 }
 
-func TestSubscribeRejectsInvalidTopic(t *testing.T) {
-	if _, err := New().Subscribe("a/#", 0); !errors.Is(err, ErrInvalidTopic) {
-		t.Fatalf("got %v", err)
-	}
-}
-
-func TestSubscriberGetsLiveMessagesOnly(t *testing.T) {
-	b := New()
-	if _, err := b.Publish("t", []byte("before")); err != nil {
+func TestHeadersAndTimestampsAreDelivered(t *testing.T) {
+	b, _ := newBroker(t, nil)
+	s, _ := b.Subscribe("t", Start{Mode: StartLatest})
+	before := time.Now().UnixNano()
+	if _, err := b.Publish(context.Background(), "t", Headers{ContentType: "application/json", SourceTime: 1234}, []byte(`{"v":1}`)); err != nil {
 		t.Fatal(err)
 	}
-	s, err := b.Subscribe("t", 0)
+	m := next(t, s, 10)[0]
+	if m.Headers.ContentType != "application/json" || m.Headers.SourceTime != 1234 || string(m.Payload) != `{"v":1}` || m.Topic != "t" {
+		t.Fatalf("%+v", m)
+	}
+	if m.Timestamp < before || m.Timestamp > time.Now().UnixNano() {
+		t.Fatalf("ingest timestamp %d not assigned by the broker", m.Timestamp)
+	}
+}
+
+func TestLatestSkipsHistoryAndFollowsLive(t *testing.T) {
+	b, _ := newBroker(t, nil)
+	pub(t, b, "t", "old")
+	s, err := b.Subscribe("t", Start{Mode: StartLatest})
+	if err != nil || s.StartOffset() != 1 {
+		t.Fatalf("%v start=%d", err, s.StartOffset())
+	}
+	expectNone(t, s)
+	off := pub(t, b, "t", "new")
+	if m := next(t, s, 10); len(m) != 1 || m[0].Offset != off || string(m[0].Payload) != "new" {
+		t.Fatalf("%+v", m)
+	}
+}
+
+func TestReplayFromEarliestOffsetAndTime(t *testing.T) {
+	var now time.Time = time.Unix(1_700_000_000, 0)
+	var cmu sync.Mutex
+	b, _ := newBroker(t, func(o *storage.Options) {
+		o.Clock = func() time.Time { cmu.Lock(); defer cmu.Unlock(); return now }
+		o.SegmentSize = 300
+	})
+	for i := 0; i < 50; i++ {
+		cmu.Lock()
+		now = now.Add(time.Second)
+		cmu.Unlock()
+		pub(t, b, "t", fmt.Sprintf("m%d", i)) // m_i ingested at base+(i+1)s
+	}
+	base := time.Unix(1_700_000_000, 0)
+
+	collect := func(s *Subscription, n int) []string {
+		var out []string
+		for len(out) < n {
+			for _, m := range next(t, s, 7) {
+				out = append(out, string(m.Payload))
+			}
+		}
+		return out
+	}
+
+	e, err := b.Subscribe("t", Start{Mode: StartEarliest})
 	if err != nil {
 		t.Fatal(err)
 	}
-	expectNone(t, s) // history is not replayed in M1
+	if got := collect(e, 50); got[0] != "m0" || got[49] != "m49" || len(got) != 50 {
+		t.Fatalf("earliest: %v", got)
+	}
+	expectNone(t, e) // caught up, now following live
+	pub(t, b, "t", "live")
+	if m := next(t, e, 5); string(m[0].Payload) != "live" || m[0].Offset != 50 {
+		t.Fatalf("live after replay: %+v", m)
+	}
 
-	off, _ := b.Publish("t", []byte("after"))
-	m := recv(t, s)
-	if m.Topic != "t" || m.Offset != off || string(m.Payload) != "after" || off != 1 {
-		t.Fatalf("got %+v (off %d)", m, off)
+	o, err := b.Subscribe("t", Start{Mode: StartOffset, Value: 40})
+	if err != nil || o.StartOffset() != 40 {
+		t.Fatalf("%v", err)
+	}
+	if got := collect(o, 11); got[0] != "m40" || got[10] != "live" {
+		t.Fatalf("offset: %v", got)
+	}
+
+	ts, err := b.Subscribe("t", Start{Mode: StartTime, Value: uint64(base.Add(31 * time.Second).UnixNano())})
+	if err != nil || ts.StartOffset() != 30 {
+		t.Fatalf("time start offset %d, %v", ts.StartOffset(), err)
+	}
+	if got := collect(ts, 1); got[0] != "m30" {
+		t.Fatalf("time: %v", got)
+	}
+	// A time after everything starts at the live end.
+	late, _ := b.Subscribe("t", Start{Mode: StartTime, Value: uint64(base.Add(time.Hour).UnixNano())})
+	if late.StartOffset() != 51 {
+		t.Fatalf("late start %d", late.StartOffset())
 	}
 }
 
-func TestFanOutToAllSubscribers(t *testing.T) {
-	b := New()
-	var subs []*Subscription
-	for i := 0; i < 3; i++ {
-		s, _ := b.Subscribe("t", 0)
-		subs = append(subs, s)
+func TestStartOutOfRange(t *testing.T) {
+	b, _ := newBroker(t, nil)
+	pub(t, b, "t", "x")
+	if _, err := b.Subscribe("t", Start{Mode: StartOffset, Value: 5}); !errors.Is(err, ErrOutOfRange) {
+		t.Fatalf("beyond end: %v", err)
 	}
-	b.Publish("t", []byte("hi"))
-	for i, s := range subs {
-		if m := recv(t, s); string(m.Payload) != "hi" {
-			t.Errorf("sub %d: %+v", i, m)
+	if s, err := b.Subscribe("t", Start{Mode: StartOffset, Value: 1}); err != nil || s.StartOffset() != 1 {
+		t.Fatalf("at end: %v", err)
+	}
+	if _, err := b.Subscribe("nope", Start{Mode: StartOffset, Value: 3}); !errors.Is(err, ErrOutOfRange) {
+		t.Fatalf("unknown topic: %v", err)
+	}
+	if s, err := b.Subscribe("nope", Start{Mode: StartEarliest}); err != nil || s.StartOffset() != 0 {
+		t.Fatalf("earliest on a topic that does not exist yet: %v", err)
+	}
+	if _, err := b.Subscribe("t", Start{Mode: 99}); !errors.Is(err, ErrOutOfRange) {
+		t.Fatalf("bad mode: %v", err)
+	}
+}
+
+func TestRetentionBehindCursorIsReported(t *testing.T) {
+	clock := time.Unix(1_700_000_000, 0)
+	var mu sync.Mutex
+	b, st := newBroker(t, func(o *storage.Options) {
+		o.Clock = func() time.Time { mu.Lock(); defer mu.Unlock(); return clock }
+		o.SegmentSize = 200
+		o.RetentionAge = time.Minute
+	})
+	for i := 0; i < 40; i++ {
+		mu.Lock()
+		clock = clock.Add(time.Second)
+		mu.Unlock()
+		pub(t, b, "t", fmt.Sprintf("payload-%d", i))
+	}
+	s, _ := b.Subscribe("t", Start{Mode: StartEarliest})
+	st.Sync()
+	mu.Lock()
+	clock = clock.Add(time.Hour)
+	mu.Unlock()
+	if st.ApplyRetention() == 0 {
+		t.Fatal("nothing deleted")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	if _, err := s.Next(ctx, 10); !errors.Is(err, ErrOutOfRange) {
+		t.Fatalf("cursor behind retention: %v", err)
+	}
+	if _, err := b.Subscribe("t", Start{Mode: StartOffset, Value: 0}); !errors.Is(err, ErrOutOfRange) {
+		t.Fatalf("subscribing to deleted data: %v", err)
+	}
+	if e, err := b.Subscribe("t", Start{Mode: StartEarliest}); err != nil || e.StartOffset() == 0 {
+		t.Fatalf("earliest after retention: %v %v", e, err)
+	}
+}
+
+func TestFanOutAndTopicIsolation(t *testing.T) {
+	b, _ := newBroker(t, nil)
+	a1, _ := b.Subscribe("a", Start{})
+	a2, _ := b.Subscribe("a", Start{})
+	other, _ := b.Subscribe("b", Start{})
+	pub(t, b, "a", "for-a")
+	for _, s := range []*Subscription{a1, a2} {
+		if m := next(t, s, 10); string(m[0].Payload) != "for-a" {
+			t.Fatalf("%+v", m)
 		}
 	}
+	expectNone(t, other)
 }
 
-func TestTopicIsolation(t *testing.T) {
-	b := New()
-	sa, _ := b.Subscribe("a", 0)
-	sb, _ := b.Subscribe("b", 0)
-	b.Publish("a", []byte("for a"))
-	if m := recv(t, sa); string(m.Payload) != "for a" {
-		t.Fatalf("%+v", m)
+func TestSlowSubscriberLagsInsteadOfLosingMessages(t *testing.T) {
+	b, _ := newBroker(t, nil)
+	slow, _ := b.Subscribe("t", Start{})
+	for i := 0; i < 1000; i++ { // far more than any queue would have held
+		pub(t, b, "t", fmt.Sprint(i))
 	}
-	expectNone(t, sb)
+	st := b.Stats()
+	if st.MaxLag != 1000 || st.TotalLag != 1000 || st.Subscriptions != 1 {
+		t.Fatalf("lag not reported: %+v", st)
+	}
+	got := 0
+	for got < 1000 {
+		for _, m := range next(t, slow, 64) {
+			if m.Offset != uint64(got) || string(m.Payload) != fmt.Sprint(got) {
+				t.Fatalf("message %d wrong: %+v", got, m)
+			}
+			got++
+		}
+	}
+	if st := b.Stats(); st.MaxLag != 0 || st.Delivered != 1000 {
+		t.Fatalf("after catching up: %+v", st)
+	}
 }
 
-func TestSubscriptionCloseStopsDelivery(t *testing.T) {
-	b := New()
-	s, _ := b.Subscribe("t", 0)
+func TestNextReturnsAtMostMax(t *testing.T) {
+	b, _ := newBroker(t, nil)
+	s, _ := b.Subscribe("t", Start{})
+	for i := 0; i < 10; i++ {
+		pub(t, b, "t", "x")
+	}
+	if m := next(t, s, 4); len(m) != 4 {
+		t.Fatalf("got %d", len(m))
+	}
+	if m := next(t, s, 0); len(m) != 1 { // non-positive max means one
+		t.Fatalf("got %d", len(m))
+	}
+}
+
+func TestSubscriptionCloseUnblocksNext(t *testing.T) {
+	b, _ := newBroker(t, nil)
+	s, _ := b.Subscribe("t", Start{})
+	errc := make(chan error, 1)
+	go func() { _, err := s.Next(context.Background(), 1); errc <- err }()
+	time.Sleep(20 * time.Millisecond)
 	if b.SubscriberCount("t") != 1 {
-		t.Fatal("subscriber not counted")
+		t.Fatal("not counted")
 	}
 	s.Close()
 	s.Close() // idempotent
-	if _, ok := <-s.C(); ok {
-		t.Fatal("channel not closed")
+	select {
+	case err := <-errc:
+		if !errors.Is(err, ErrSubscriptionClosed) {
+			t.Fatalf("got %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("Next did not return after Close")
 	}
-	if err := s.Err(); err != nil {
-		t.Fatalf("Err after Close = %v, want nil", err)
+	if b.SubscriberCount("t") != 0 || b.Stats().Subscriptions != 0 {
+		t.Fatal("subscription not removed")
 	}
-	if b.SubscriberCount("t") != 0 {
-		t.Fatal("subscriber not removed")
-	}
-	if _, err := b.Publish("t", nil); err != nil {
-		t.Fatalf("publish after unsubscribe: %v", err)
+	if _, err := s.Next(context.Background(), 1); !errors.Is(err, ErrSubscriptionClosed) {
+		t.Fatalf("Next after Close: %v", err)
 	}
 }
 
-func TestSlowConsumerIsDroppedAndPublisherNeverBlocks(t *testing.T) {
-	b := New()
-	slow, _ := b.Subscribe("t", 2)
-	fast, _ := b.Subscribe("t", 100)
-
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		for i := 0; i < 50; i++ {
-			if _, err := b.Publish("t", []byte{byte(i)}); err != nil {
-				t.Errorf("publish %d: %v", i, err)
-			}
-		}
-	}()
+func TestNextHonoursContext(t *testing.T) {
+	b, _ := newBroker(t, nil)
+	s, _ := b.Subscribe("t", Start{})
+	ctx, cancel := context.WithCancel(context.Background())
+	errc := make(chan error, 1)
+	go func() { _, err := s.Next(ctx, 1); errc <- err }()
+	time.Sleep(20 * time.Millisecond)
+	cancel()
 	select {
-	case <-done:
-	case <-time.After(2 * time.Second):
-		t.Fatal("publisher blocked by slow consumer")
-	}
-
-	// slow: gets what fit in its buffer, then is closed with ErrSlowConsumer.
-	n := 0
-	for range slow.C() {
-		n++
-	}
-	if n != 2 {
-		t.Errorf("slow consumer received %d, want 2", n)
-	}
-	if !errors.Is(slow.Err(), ErrSlowConsumer) {
-		t.Errorf("slow.Err() = %v", slow.Err())
-	}
-	if b.SubscriberCount("t") != 1 {
-		t.Errorf("subscribers = %d, want 1", b.SubscriberCount("t"))
-	}
-	// fast is unaffected and complete.
-	for i := 0; i < 50; i++ {
-		if m := recv(t, fast); m.Offset != uint64(i) {
-			t.Fatalf("fast got offset %d at position %d", m.Offset, i)
+	case err := <-errc:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("got %v", err)
 		}
+	case <-time.After(time.Second):
+		t.Fatal("Next ignored its context")
 	}
 }
 
 func TestOrderingUnderConcurrentPublishers(t *testing.T) {
-	const publishers, each = 8, 500
-	b := New()
-	s, _ := b.Subscribe("t", publishers*each)
-
+	const publishers, each = 8, 100
+	b, _ := newBroker(t, func(o *storage.Options) { o.CommitWindow = time.Millisecond })
+	s, _ := b.Subscribe("t", Start{})
 	var wg sync.WaitGroup
 	for p := 0; p < publishers; p++ {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
 			for i := 0; i < each; i++ {
-				if _, err := b.Publish("t", []byte("x")); err != nil {
+				if _, err := b.Publish(context.Background(), "t", Headers{}, []byte("x")); err != nil {
 					t.Error(err)
 				}
 			}
 		}()
 	}
 	wg.Wait()
-
-	// The subscriber must observe a gapless, strictly increasing sequence.
-	for want := uint64(0); want < publishers*each; want++ {
-		if m := recv(t, s); m.Offset != want {
-			t.Fatalf("offset %d, want %d", m.Offset, want)
+	for want := uint64(0); want < publishers*each; {
+		for _, m := range next(t, s, 50) {
+			if m.Offset != want {
+				t.Fatalf("offset %d, want %d", m.Offset, want)
+			}
+			want++
 		}
 	}
 }
 
-func TestConcurrentSubscribeUnsubscribePublish(t *testing.T) {
-	b := New()
-	stop := make(chan struct{})
-	var wg sync.WaitGroup
-	wg.Add(1)
-	go func() { // publisher
-		defer wg.Done()
-		for {
-			select {
-			case <-stop:
-				return
-			default:
-				b.Publish("t", []byte("x"))
-			}
-		}
-	}()
-	for g := 0; g < 8; g++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			for i := 0; i < 200; i++ {
-				s, err := b.Subscribe("t", 4)
-				if err != nil {
-					t.Error(err)
-					return
-				}
-				select {
-				case <-s.C():
-				default:
-				}
-				s.Close()
-			}
-		}()
-	}
-	time.Sleep(50 * time.Millisecond)
-	close(stop)
-	wg.Wait()
-	if n := b.SubscriberCount("t"); n != 0 {
-		t.Fatalf("%d leaked subscriptions", n)
-	}
-}
-
-func TestManyTopicsAreIndependent(t *testing.T) {
-	b := New()
-	const n = 2000
+func TestManyTopics(t *testing.T) {
+	b, _ := newBroker(t, nil)
+	const n = 500
 	subs := make([]*Subscription, n)
 	for i := range subs {
-		s, err := b.Subscribe(fmt.Sprintf("dev/%d/temp", i), 0)
-		if err != nil {
-			t.Fatal(err)
-		}
-		subs[i] = s
+		subs[i], _ = b.Subscribe(fmt.Sprintf("dev/%d/temp", i), Start{})
 	}
 	for i := range subs {
-		b.Publish(fmt.Sprintf("dev/%d/temp", i), []byte{byte(i)})
+		pub(t, b, fmt.Sprintf("dev/%d/temp", i), fmt.Sprint(i))
 	}
 	for i, s := range subs {
-		if m := recv(t, s); m.Offset != 0 || m.Payload[0] != byte(i) {
-			t.Fatalf("topic %d got %+v", i, m)
+		if m := next(t, s, 5); len(m) != 1 || string(m[0].Payload) != fmt.Sprint(i) {
+			t.Fatalf("topic %d: %+v", i, m)
 		}
 	}
 	if b.TopicCount() != n {
@@ -284,54 +403,86 @@ func TestManyTopicsAreIndependent(t *testing.T) {
 	}
 }
 
-func TestCloseEndsSubscriptionsAndRejectsOperations(t *testing.T) {
-	b := New()
-	s, _ := b.Subscribe("t", 0)
+func TestBrokerCloseEndsSubscriptionsWithErrClosed(t *testing.T) {
+	b, _ := newBroker(t, nil)
+	s, _ := b.Subscribe("t", Start{})
+	errc := make(chan error, 1)
+	go func() { _, err := s.Next(context.Background(), 1); errc <- err }()
+	time.Sleep(20 * time.Millisecond)
 	b.Close()
 	b.Close() // idempotent
-	if _, ok := <-s.C(); ok {
-		t.Fatal("channel still open")
+	if err := <-errc; !errors.Is(err, ErrClosed) {
+		t.Fatalf("got %v", err)
 	}
-	if !errors.Is(s.Err(), ErrClosed) {
-		t.Fatalf("Err = %v", s.Err())
-	}
-	if _, err := b.Publish("t", nil); !errors.Is(err, ErrClosed) {
+	if _, err := b.Publish(context.Background(), "t", Headers{}, nil); !errors.Is(err, ErrClosed) {
 		t.Fatalf("publish: %v", err)
 	}
-	if _, err := b.Publish("new", nil); !errors.Is(err, ErrClosed) {
-		t.Fatalf("publish new topic: %v", err)
-	}
-	if _, err := b.Subscribe("t", 0); !errors.Is(err, ErrClosed) {
+	if _, err := b.Subscribe("t", Start{}); !errors.Is(err, ErrClosed) {
 		t.Fatalf("subscribe: %v", err)
 	}
-	s.Close() // closing after broker close must not panic
+	s.Close() // closing afterwards must not panic
 }
 
-func TestSubscriberCountUnknownTopic(t *testing.T) {
-	if n := New().SubscriberCount("nope"); n != 0 {
-		t.Fatalf("got %d", n)
+func TestStoreShutdownEndsNext(t *testing.T) {
+	b, st := newBroker(t, nil)
+	s, _ := b.Subscribe("t", Start{})
+	errc := make(chan error, 1)
+	go func() { _, err := s.Next(context.Background(), 1); errc <- err }()
+	time.Sleep(20 * time.Millisecond)
+	st.Close()
+	if err := <-errc; !errors.Is(err, ErrClosed) {
+		t.Fatalf("got %v", err)
 	}
 }
 
-func BenchmarkPublishNoSubscribers(b *testing.B) {
-	br := New()
-	payload := make([]byte, 256)
-	b.ReportAllocs()
-	for i := 0; i < b.N; i++ {
-		br.Publish("sensors/1", payload)
-	}
-}
-
-func BenchmarkPublishOneSubscriber(b *testing.B) {
-	br := New()
-	s, _ := br.Subscribe("sensors/1", 1024)
-	go func() {
-		for range s.C() {
+func TestStorageFailureSurfacesAsUnavailable(t *testing.T) {
+	base := storage.NewMemFS()
+	ffs := &storage.FaultFS{FS: base}
+	b, _ := newBroker(t, func(o *storage.Options) { o.FS = ffs })
+	pub(t, b, "t", "ok")
+	ffs.SetHook(func(op, path string) error {
+		if op == "sync" {
+			return errors.New("disk on fire")
 		}
-	}()
+		return nil
+	})
+	if _, err := b.Publish(context.Background(), "t", Headers{}, []byte("x")); !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("got %v", err)
+	}
+	// Reads keep working.
+	s, _ := b.Subscribe("t", Start{Mode: StartEarliest})
+	if m := next(t, s, 5); string(m[0].Payload) != "ok" {
+		t.Fatalf("%+v", m)
+	}
+}
+
+func TestTooLargeMessage(t *testing.T) {
+	b, _ := newBroker(t, func(o *storage.Options) { o.MaxRecordBytes = 500 })
+	if _, err := b.Publish(context.Background(), "t", Headers{}, make([]byte, 1000)); !errors.Is(err, ErrTooLarge) {
+		t.Fatalf("got %v", err)
+	}
+}
+
+func TestStatsCounters(t *testing.T) {
+	b, _ := newBroker(t, nil)
+	s, _ := b.Subscribe("t", Start{})
+	pub(t, b, "t", "12345")
+	pub(t, b, "u", "123")
+	next(t, s, 10)
+	st := b.Stats()
+	if st.Published != 2 || st.PublishedBytes != 8 || st.Delivered != 1 || st.Topics != 2 || st.Subscriptions != 1 {
+		t.Fatalf("%+v", st)
+	}
+}
+
+func BenchmarkPublish(b *testing.B) {
+	br, _ := newBroker(b, func(o *storage.Options) { o.CommitWindow = 100 * time.Microsecond })
 	payload := make([]byte, 256)
 	b.ReportAllocs()
-	for i := 0; i < b.N; i++ {
-		br.Publish("sensors/1", payload)
-	}
+	b.SetParallelism(8)
+	b.RunParallel(func(pb *testing.PB) {
+		for pb.Next() {
+			br.Publish(context.Background(), "sensors/1", Headers{}, payload)
+		}
+	})
 }

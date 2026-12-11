@@ -18,9 +18,9 @@ import (
 type Config struct {
 	// MaxFrameSize bounds a single frame (default protocol.DefaultMaxFrame).
 	MaxFrameSize uint32
-	// SubscriberBuffer is the per-subscription queue length in the broker
-	// (default broker.DefaultSubscriberBuffer).
-	SubscriberBuffer int
+	// DeliveryBatch is the most messages written to a subscriber in one
+	// network write (default 64). Larger batches make replay faster.
+	DeliveryBatch int
 	// ReadBufferSize is the per-connection bufio size (default 4096). Kept
 	// small on purpose: thousands of mostly idle device connections must fit
 	// in the memory budget.
@@ -37,8 +37,8 @@ func (c Config) withDefaults() Config {
 	if c.MaxFrameSize == 0 {
 		c.MaxFrameSize = protocol.DefaultMaxFrame
 	}
-	if c.SubscriberBuffer <= 0 {
-		c.SubscriberBuffer = broker.DefaultSubscriberBuffer
+	if c.DeliveryBatch <= 0 {
+		c.DeliveryBatch = 64
 	}
 	if c.ReadBufferSize <= 0 {
 		c.ReadBufferSize = 4096

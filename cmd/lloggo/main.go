@@ -26,6 +26,7 @@ import (
 	"github.com/knutekje/lloggo/internal/config"
 	"github.com/knutekje/lloggo/internal/metrics"
 	"github.com/knutekje/lloggo/internal/server"
+	"github.com/knutekje/lloggo/internal/storage"
 )
 
 func main() {
@@ -65,13 +66,21 @@ func run(args, environ []string) error {
 		return err
 	}
 
-	b := broker.New()
+	// Recovery happens here: torn tails are repaired, the journal replayed.
+	// Corruption beyond a torn tail refuses to start rather than serve guesses.
+	store, err := storage.Open(cfg.StorageOptions(log))
+	if err != nil {
+		ln.Close()
+		return fmt.Errorf("open storage in %s: %w", cfg.DataDir, err)
+	}
+	log.Info("storage ready", "dir", cfg.DataDir, "topics", store.Stats().Topics)
+
+	b := broker.New(store)
 	srv := server.New(b, server.Config{
-		MaxFrameSize:     cfg.MaxFrame,
-		SubscriberBuffer: cfg.SubscriberBuffer,
-		ReadBufferSize:   cfg.ReadBuffer,
-		IdleTimeout:      cfg.IdleTimeout,
-		WriteTimeout:     cfg.WriteTimeout,
+		MaxFrameSize:   cfg.MaxFrame,
+		ReadBufferSize: cfg.ReadBuffer,
+		IdleTimeout:    cfg.IdleTimeout,
+		WriteTimeout:   cfg.WriteTimeout,
 	}, log)
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -84,9 +93,10 @@ func run(args, environ []string) error {
 		aln, err := net.Listen("tcp", cfg.AdminAddr)
 		if err != nil {
 			ln.Close()
+			store.Close()
 			return fmt.Errorf("admin listener: %w", err)
 		}
-		adm = admin.New(metrics.NewRegistry(b, srv), cfg.Pprof)
+		adm = admin.New(metrics.NewRegistry(b, srv, store), cfg.Pprof)
 		admErr = make(chan error, 1)
 		go func() { admErr <- adm.Serve(aln) }()
 		log.Info("admin listening", "addr", aln.Addr().String(), "pprof", cfg.Pprof)
@@ -102,11 +112,11 @@ func run(args, environ []string) error {
 	select {
 	case err := <-serveErr:
 		b.Close()
-		return err
+		return errors.Join(err, store.Close())
 	case err := <-admErr: // nil channel when admin is disabled: never fires
-		b.Close()
 		srv.Shutdown(context.Background())
-		return fmt.Errorf("admin server stopped: %w", err)
+		b.Close()
+		return errors.Join(fmt.Errorf("admin server stopped: %w", err), store.Close())
 	case <-ctx.Done():
 	}
 
@@ -118,6 +128,8 @@ func run(args, environ []string) error {
 	defer cancel()
 	err = srv.Shutdown(sctx)
 	b.Close()
+	// Last: flushes and fsyncs everything, so a clean stop needs no recovery.
+	err = errors.Join(err, store.Close())
 	if adm != nil {
 		err = errors.Join(err, adm.Shutdown(sctx))
 	}

@@ -12,6 +12,7 @@
 package config
 
 import (
+	"errors"
 	"flag"
 	"fmt"
 	"log/slog"
@@ -20,39 +21,57 @@ import (
 	"strings"
 	"time"
 
-	"github.com/knutekje/lloggo/internal/broker"
 	"github.com/knutekje/lloggo/internal/protocol"
+	"github.com/knutekje/lloggo/internal/storage"
 )
 
 const EnvPrefix = "LLOGGO_"
 
 // Config is the complete server configuration.
 type Config struct {
-	Addr             string        // TCP listen address
-	MaxFrame         uint32        // largest accepted frame, bytes
-	SubscriberBuffer int           // per-subscription queue length
-	ReadBuffer       int           // per-connection read buffer, bytes
-	IdleTimeout      time.Duration // disconnect silent clients; 0 disables
-	WriteTimeout     time.Duration // per-write timeout towards a client
-	ShutdownGrace    time.Duration // time allowed for graceful shutdown
-	LogLevel         slog.Level
-	AdminAddr        string // HTTP listen address for /metrics and probes; empty disables
-	Pprof            bool   // serve /debug/pprof on the admin address
+	Addr          string        // TCP listen address
+	MaxFrame      uint32        // largest accepted frame, bytes
+	ReadBuffer    int           // per-connection read buffer, bytes
+	IdleTimeout   time.Duration // disconnect silent clients; 0 disables
+	WriteTimeout  time.Duration // per-write timeout towards a client
+	ShutdownGrace time.Duration // time allowed for graceful shutdown
+	LogLevel      slog.Level
+	AdminAddr     string // HTTP listen address for /metrics and probes; empty disables
+	Pprof         bool   // serve /debug/pprof on the admin address
+
+	DataDir            string        // where the journal and topic logs live
+	SegmentSize        int64         // roll topic segment files at this size
+	JournalSegmentSize int64         // roll journal files at this size
+	CommitWindow       time.Duration // group-commit batching window; 0 commits immediately
+	FlushInterval      time.Duration // move committed records into topic files
+	CheckpointInterval time.Duration // fsync topic files and trim the journal
+	RetentionAge       time.Duration // delete data older than this; 0 keeps forever
+	RetentionBytes     int64         // per-topic size cap; 0 = unlimited
+	MaxPendingBytes    int64         // refuse writes beyond this much unflushed data
 }
 
 // Default returns the built-in defaults.
 func Default() Config {
 	return Config{
-		Addr:             ":6020",
-		MaxFrame:         protocol.DefaultMaxFrame,
-		SubscriberBuffer: broker.DefaultSubscriberBuffer,
-		ReadBuffer:       4096,
-		IdleTimeout:      0,
-		WriteTimeout:     10 * time.Second,
-		ShutdownGrace:    10 * time.Second,
-		LogLevel:         slog.LevelInfo,
-		AdminAddr:        ":9090",
-		Pprof:            false,
+		Addr:          ":6020",
+		MaxFrame:      protocol.DefaultMaxFrame,
+		ReadBuffer:    4096,
+		IdleTimeout:   0,
+		WriteTimeout:  10 * time.Second,
+		ShutdownGrace: 10 * time.Second,
+		LogLevel:      slog.LevelInfo,
+		AdminAddr:     ":9090",
+		Pprof:         false,
+
+		DataDir:            "data",
+		SegmentSize:        8 << 20,
+		JournalSegmentSize: 32 << 20,
+		CommitWindow:       5 * time.Millisecond,
+		FlushInterval:      5 * time.Second,
+		CheckpointInterval: 30 * time.Second,
+		RetentionAge:       0,
+		RetentionBytes:     0,
+		MaxPendingBytes:    64 << 20,
 	}
 }
 
@@ -93,6 +112,64 @@ func durOpt(name string, allowZero bool, field func(*Config) *time.Duration) fun
 	}
 }
 
+// parseBytes accepts a plain byte count or a count with a unit. Both the
+// Kubernetes spellings (Ki, Mi, Gi) and the common ones (KiB, MiB, GiB, KB,
+// MB, GB, B) are understood; K/M/G are binary multiples like Ki/Mi/Gi, to
+// match what people write in resource manifests.
+func parseBytes(v string) (int64, error) {
+	v = strings.TrimSpace(v)
+	units := []struct {
+		suffix string
+		mult   int64
+	}{
+		{"KiB", 1 << 10}, {"MiB", 1 << 20}, {"GiB", 1 << 30},
+		{"KB", 1 << 10}, {"MB", 1 << 20}, {"GB", 1 << 30},
+		{"Ki", 1 << 10}, {"Mi", 1 << 20}, {"Gi", 1 << 30},
+		{"K", 1 << 10}, {"M", 1 << 20}, {"G", 1 << 30},
+		{"B", 1},
+	}
+	mult := int64(1)
+	for _, u := range units {
+		if strings.HasSuffix(v, u.suffix) {
+			v, mult = strings.TrimSpace(strings.TrimSuffix(v, u.suffix)), u.mult
+			break
+		}
+	}
+	n, err := strconv.ParseInt(v, 10, 64)
+	if err != nil || n < 0 || n > (1<<62)/mult {
+		return 0, fmt.Errorf("%q is not a size like 8Mi, 512KiB or 1048576", v)
+	}
+	return n * mult, nil
+}
+
+func sizeOpt(name string, min, max int64, field func(*Config) *int64) func(*Config, string) error {
+	return func(c *Config, v string) error {
+		n, err := parseBytes(v)
+		if err != nil {
+			return fmt.Errorf("%s: %v", name, err)
+		}
+		if n < min || n > max {
+			return fmt.Errorf("%s: %d out of range [%d, %d]", name, n, min, max)
+		}
+		*field(c) = n
+		return nil
+	}
+}
+
+func rangedDur(name string, min, max time.Duration, field func(*Config) *time.Duration) func(*Config, string) error {
+	return func(c *Config, v string) error {
+		d, err := time.ParseDuration(strings.TrimSpace(v))
+		if err != nil {
+			return fmt.Errorf("%s: %q is not a duration like 500ms or 30s", name, v)
+		}
+		if d < min || d > max {
+			return fmt.Errorf("%s: %s out of range [%s, %s]", name, d, min, max)
+		}
+		*field(c) = d
+		return nil
+	}
+}
+
 // Options is the single source of truth for every setting.
 var Options = []Option{
 	{
@@ -119,19 +196,6 @@ var Options = []Option{
 			return nil
 		},
 		get: func(c Config) string { return strconv.FormatUint(uint64(c.MaxFrame), 10) },
-	},
-	{
-		Env: EnvPrefix + "SUBSCRIBER_BUFFER", Flag: "subscriber-buffer",
-		Help: "per-subscription queue length in messages (1..1048576)",
-		set: func(c *Config, v string) error {
-			var n uint64
-			if err := uintOpt("subscriber-buffer", 1, 1<<20, func(*Config) *uint64 { return &n })(c, v); err != nil {
-				return err
-			}
-			c.SubscriberBuffer = int(n)
-			return nil
-		},
-		get: func(c Config) string { return strconv.Itoa(c.SubscriberBuffer) },
 	},
 	{
 		Env: EnvPrefix + "READ_BUFFER", Flag: "read-buffer",
@@ -203,6 +267,66 @@ var Options = []Option{
 			return nil
 		},
 		get: func(c Config) string { return strconv.FormatBool(c.Pprof) },
+	},
+	{
+		Env: EnvPrefix + "DATA_DIR", Flag: "data-dir",
+		Help: "directory for the journal and topic logs; mount a persistent volume here",
+		set: func(c *Config, v string) error {
+			if strings.TrimSpace(v) == "" {
+				return errors.New("data-dir must not be empty")
+			}
+			c.DataDir = v
+			return nil
+		},
+		get: func(c Config) string { return c.DataDir },
+	},
+	{
+		Env: EnvPrefix + "SEGMENT_SIZE", Flag: "segment-size",
+		Help: "roll topic segment files at this size, e.g. 8Mi (64Ki..1Gi)",
+		set:  sizeOpt("segment-size", 64<<10, 1<<30, func(c *Config) *int64 { return &c.SegmentSize }),
+		get:  func(c Config) string { return strconv.FormatInt(c.SegmentSize, 10) },
+	},
+	{
+		Env: EnvPrefix + "JOURNAL_SEGMENT_SIZE", Flag: "journal-segment-size",
+		Help: "roll journal files at this size, e.g. 32Mi (1Mi..1Gi)",
+		set:  sizeOpt("journal-segment-size", 1<<20, 1<<30, func(c *Config) *int64 { return &c.JournalSegmentSize }),
+		get:  func(c Config) string { return strconv.FormatInt(c.JournalSegmentSize, 10) },
+	},
+	{
+		Env: EnvPrefix + "COMMIT_WINDOW", Flag: "commit-window",
+		Help: "group-commit window: how long to gather concurrent publishes into one fsync (0s..1s); 0s commits immediately",
+		set:  rangedDur("commit-window", 0, time.Second, func(c *Config) *time.Duration { return &c.CommitWindow }),
+		get:  func(c Config) string { return c.CommitWindow.String() },
+	},
+	{
+		Env: EnvPrefix + "FLUSH_INTERVAL", Flag: "flush-interval",
+		Help: "how often committed records are written to topic files (10ms..1h)",
+		set:  rangedDur("flush-interval", 10*time.Millisecond, time.Hour, func(c *Config) *time.Duration { return &c.FlushInterval }),
+		get:  func(c Config) string { return c.FlushInterval.String() },
+	},
+	{
+		Env: EnvPrefix + "CHECKPOINT_INTERVAL", Flag: "checkpoint-interval",
+		Help: "how often topic files are fsynced and the journal trimmed (100ms..24h)",
+		set:  rangedDur("checkpoint-interval", 100*time.Millisecond, 24*time.Hour, func(c *Config) *time.Duration { return &c.CheckpointInterval }),
+		get:  func(c Config) string { return c.CheckpointInterval.String() },
+	},
+	{
+		Env: EnvPrefix + "RETENTION_AGE", Flag: "retention-age",
+		Help: "delete data older than this, e.g. 168h; 0 keeps forever",
+		set:  durOpt("retention-age", true, func(c *Config) *time.Duration { return &c.RetentionAge }),
+		get:  func(c Config) string { return c.RetentionAge.String() },
+	},
+	{
+		Env: EnvPrefix + "RETENTION_BYTES", Flag: "retention-bytes",
+		Help: "per-topic size cap, e.g. 1Gi; 0 = unlimited",
+		set:  sizeOpt("retention-bytes", 0, 1<<50, func(c *Config) *int64 { return &c.RetentionBytes }),
+		get:  func(c Config) string { return strconv.FormatInt(c.RetentionBytes, 10) },
+	},
+	{
+		Env: EnvPrefix + "MAX_PENDING_BYTES", Flag: "max-pending-bytes",
+		Help: "refuse publishes (retryable) when this much committed data is waiting to be written to topic files, e.g. 64Mi",
+		set:  sizeOpt("max-pending-bytes", 1<<20, 1<<34, func(c *Config) *int64 { return &c.MaxPendingBytes }),
+		get:  func(c Config) string { return strconv.FormatInt(c.MaxPendingBytes, 10) },
 	},
 }
 
@@ -285,4 +409,25 @@ func (c Config) LogValue() slog.Value {
 		attrs = append(attrs, slog.String(o.Flag, o.get(c)))
 	}
 	return slog.GroupValue(attrs...)
+}
+
+// StorageOptions maps the configuration onto the storage engine.
+func (c Config) StorageOptions(log *slog.Logger) storage.Options {
+	window := c.CommitWindow
+	if window == 0 {
+		window = -1 // storage: 0 means "default", negative means "no window"
+	}
+	return storage.Options{
+		Dir:                c.DataDir,
+		SegmentSize:        c.SegmentSize,
+		JournalSegmentSize: c.JournalSegmentSize,
+		CommitWindow:       window,
+		FlushInterval:      c.FlushInterval,
+		CheckpointInterval: c.CheckpointInterval,
+		RetentionAge:       c.RetentionAge,
+		RetentionBytes:     c.RetentionBytes,
+		MaxPendingBytes:    c.MaxPendingBytes,
+		MaxRecordBytes:     c.MaxFrame + 64<<10, // frame limit plus headroom for topic and headers
+		Logger:             log,
+	}
 }

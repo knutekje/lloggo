@@ -13,6 +13,9 @@ func TestPublishBodyRoundTrip(t *testing.T) {
 		{Topic: "t", Payload: nil},
 		{Topic: "", Payload: []byte("empty topic is a codec-level success")},
 		{Topic: "ünïcödé/トピック", Payload: []byte{0, 1, 2, 255}},
+		{Topic: "h", Headers: Headers{ContentType: "application/json"}, Payload: []byte("{}")},
+		{Topic: "h", Headers: Headers{SourceTime: 1700000000123456789}, Payload: []byte("x")},
+		{Topic: "h", Headers: Headers{ContentType: "text/plain", SourceTime: -5}},
 	}
 	for _, in := range tests {
 		b, err := in.Marshal()
@@ -23,9 +26,32 @@ func TestPublishBodyRoundTrip(t *testing.T) {
 		if err := out.Unmarshal(b); err != nil {
 			t.Fatal(err)
 		}
-		if out.Topic != in.Topic || !bytes.Equal(out.Payload, in.Payload) {
+		if out.Topic != in.Topic || out.Headers != in.Headers || !bytes.Equal(out.Payload, in.Payload) {
 			t.Fatalf("got %+v want %+v", out, in)
 		}
+	}
+}
+
+func TestHeadersRejectUnknownFlagsAndTruncation(t *testing.T) {
+	good, _ := PublishBody{Topic: "t", Headers: Headers{ContentType: "a/b", SourceTime: 9}, Payload: []byte("p")}.Marshal()
+	hdr := 2 + 1 // topic length prefix + topic "t"
+	badFlag := append([]byte(nil), good...)
+	badFlag[hdr] |= 0x80
+	var p PublishBody
+	if err := p.Unmarshal(badFlag); !errors.Is(err, ErrMalformed) {
+		t.Errorf("unknown flag bit accepted: %v", err)
+	}
+	// Flags promise a content type and a source time, but the body ends early.
+	for cut := hdr + 1; cut < hdr+1+2+3+8; cut++ {
+		if err := p.Unmarshal(good[:cut]); !errors.Is(err, ErrMalformed) {
+			t.Errorf("truncated at %d accepted: %v", cut, err)
+		}
+	}
+	if _, err := (PublishBody{Topic: "t", Headers: Headers{ContentType: strings.Repeat("x", 1<<16)}}).Marshal(); !errors.Is(err, ErrStringTooLong) {
+		t.Errorf("oversized content type: %v", err)
+	}
+	if err := p.Unmarshal([]byte{0, 1, 't'}); !errors.Is(err, ErrMalformed) {
+		t.Errorf("missing flags byte accepted: %v", err)
 	}
 }
 
@@ -70,6 +96,7 @@ func TestSubscribeBodyRoundTrip(t *testing.T) {
 		{Topic: "a", Start: StartLatest},
 		{Topic: "a/b", Start: StartEarliest},
 		{Topic: "a/b/c", Start: StartOffset, Offset: 1<<63 + 5},
+		{Topic: "a", Start: StartTime, Offset: 1700000000000000000},
 	} {
 		b, err := in.Marshal()
 		if err != nil {
@@ -88,7 +115,7 @@ func TestSubscribeBodyRoundTrip(t *testing.T) {
 func TestSubscribeBodyMalformed(t *testing.T) {
 	good, _ := SubscribeBody{Topic: "t", Start: StartLatest}.Marshal()
 	badMode := append([]byte(nil), good...)
-	badMode[len(badMode)-9] = 3 // StartMode beyond StartOffset
+	badMode[len(badMode)-9] = 4 // StartMode beyond StartTime
 
 	for name, in := range map[string][]byte{
 		"empty":         nil,
@@ -138,6 +165,19 @@ func TestPublishAckBody(t *testing.T) {
 	}
 }
 
+func TestSubscribeAckBody(t *testing.T) {
+	for _, off := range []uint64{0, 7, 1<<64 - 1} {
+		var out SubscribeAckBody
+		if err := out.Unmarshal(SubscribeAckBody{Offset: off}.Marshal()); err != nil || out.Offset != off {
+			t.Fatalf("%d: %+v %v", off, out, err)
+		}
+	}
+	var out SubscribeAckBody
+	if err := out.Unmarshal(make([]byte, 7)); !errors.Is(err, ErrMalformed) {
+		t.Fatal(err)
+	}
+}
+
 func TestErrBody(t *testing.T) {
 	for _, in := range []ErrBody{
 		{Code: ErrCodeInvalidTopic, Message: "bad topic"},
@@ -169,7 +209,8 @@ func TestErrCodeString(t *testing.T) {
 func TestMessageBodyRoundTrip(t *testing.T) {
 	for _, in := range []MessageBody{
 		{Topic: "a", Offset: 0, Payload: []byte("x")},
-		{Topic: "a/b", Offset: 1<<64 - 1},
+		{Topic: "a/b", Offset: 1<<64 - 1, Timestamp: 1700000000000000000},
+		{Topic: "a", Timestamp: 5, Headers: Headers{ContentType: "application/json", SourceTime: 4}, Payload: []byte("{}")},
 	} {
 		b, err := in.Marshal()
 		if err != nil {
@@ -179,7 +220,7 @@ func TestMessageBodyRoundTrip(t *testing.T) {
 		if err := out.Unmarshal(b); err != nil {
 			t.Fatal(err)
 		}
-		if out.Topic != in.Topic || out.Offset != in.Offset || !bytes.Equal(out.Payload, in.Payload) {
+		if out.Topic != in.Topic || out.Offset != in.Offset || out.Timestamp != in.Timestamp || out.Headers != in.Headers || !bytes.Equal(out.Payload, in.Payload) {
 			t.Fatalf("got %+v want %+v", out, in)
 		}
 	}
@@ -188,6 +229,8 @@ func TestMessageBodyRoundTrip(t *testing.T) {
 		"empty":        nil,
 		"no offset":    {0, 1, 't'},
 		"short offset": {0, 1, 't', 1, 2, 3},
+		"no timestamp": {0, 1, 't', 0, 0, 0, 0, 0, 0, 0, 1},
+		"no headers":   append([]byte{0, 1, 't'}, make([]byte, 16)...),
 	} {
 		if err := out.Unmarshal(in); !errors.Is(err, ErrMalformed) {
 			t.Errorf("%s: %v", name, err)
@@ -198,7 +241,7 @@ func TestMessageBodyRoundTrip(t *testing.T) {
 func FuzzUnmarshalBodies(f *testing.F) {
 	pub, _ := PublishBody{Topic: "t", Payload: []byte("p")}.Marshal()
 	sub, _ := SubscribeBody{Topic: "t", Start: StartOffset, Offset: 3}.Marshal()
-	msg, _ := MessageBody{Topic: "t", Offset: 1, Payload: []byte("p")}.Marshal()
+	msg, _ := MessageBody{Topic: "t", Offset: 1, Timestamp: 2, Headers: Headers{ContentType: "x", SourceTime: 3}, Payload: []byte("p")}.Marshal()
 	for _, s := range [][]byte{nil, pub, sub, msg, {0xff, 0xff, 0}} {
 		f.Add(s)
 	}
@@ -212,7 +255,7 @@ func FuzzUnmarshalBodies(f *testing.F) {
 				t.Fatal(err)
 			}
 			var q PublishBody
-			if err := q.Unmarshal(b); err != nil || q.Topic != p.Topic || !bytes.Equal(q.Payload, p.Payload) {
+			if err := q.Unmarshal(b); err != nil || q.Topic != p.Topic || q.Headers != p.Headers || !bytes.Equal(q.Payload, p.Payload) {
 				t.Fatalf("publish round trip: %+v vs %+v (%v)", q, p, err)
 			}
 		}
@@ -234,7 +277,7 @@ func FuzzUnmarshalBodies(f *testing.F) {
 				t.Fatal(err)
 			}
 			var q MessageBody
-			if err := q.Unmarshal(b); err != nil || q.Topic != m.Topic || q.Offset != m.Offset || !bytes.Equal(q.Payload, m.Payload) {
+			if err := q.Unmarshal(b); err != nil || q.Topic != m.Topic || q.Offset != m.Offset || q.Timestamp != m.Timestamp || q.Headers != m.Headers || !bytes.Equal(q.Payload, m.Payload) {
 				t.Fatalf("message round trip: %+v vs %+v (%v)", q, m, err)
 			}
 		}
@@ -242,6 +285,8 @@ func FuzzUnmarshalBodies(f *testing.F) {
 		_ = tb.Unmarshal(in)
 		var a PublishAckBody
 		_ = a.Unmarshal(in)
+		var sa SubscribeAckBody
+		_ = sa.Unmarshal(in)
 		var e ErrBody
 		_ = e.Unmarshal(in)
 	})

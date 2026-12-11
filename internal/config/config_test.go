@@ -24,7 +24,6 @@ func TestFromEnvironAppliesEverySetting(t *testing.T) {
 		"PATH=/bin",
 		"LLOGGO_ADDR=0.0.0.0:7000",
 		"LLOGGO_MAX_FRAME=65536",
-		"LLOGGO_SUBSCRIBER_BUFFER=64",
 		"LLOGGO_READ_BUFFER=2048",
 		"LLOGGO_IDLE_TIMEOUT=5m",
 		"LLOGGO_WRITE_TIMEOUT=2s",
@@ -32,14 +31,26 @@ func TestFromEnvironAppliesEverySetting(t *testing.T) {
 		"LLOGGO_LOG_LEVEL=debug",
 		"LLOGGO_ADMIN_ADDR=127.0.0.1:9191",
 		"LLOGGO_PPROF=true",
+		"LLOGGO_DATA_DIR=/var/lib/lloggo",
+		"LLOGGO_SEGMENT_SIZE=16Mi",
+		"LLOGGO_JOURNAL_SEGMENT_SIZE=64MiB",
+		"LLOGGO_COMMIT_WINDOW=5ms",
+		"LLOGGO_FLUSH_INTERVAL=2s",
+		"LLOGGO_CHECKPOINT_INTERVAL=1m",
+		"LLOGGO_RETENTION_AGE=168h",
+		"LLOGGO_RETENTION_BYTES=2Gi",
+		"LLOGGO_MAX_PENDING_BYTES=128Mi",
 	})
 	if err != nil || len(unknown) != 0 {
 		t.Fatalf("%v %v", err, unknown)
 	}
 	want := Config{
-		Addr: "0.0.0.0:7000", MaxFrame: 65536, SubscriberBuffer: 64, ReadBuffer: 2048,
+		Addr: "0.0.0.0:7000", MaxFrame: 65536, ReadBuffer: 2048,
 		IdleTimeout: 5 * time.Minute, WriteTimeout: 2 * time.Second, ShutdownGrace: 25 * time.Second,
 		LogLevel: slog.LevelDebug, AdminAddr: "127.0.0.1:9191", Pprof: true,
+		DataDir: "/var/lib/lloggo", SegmentSize: 16 << 20, JournalSegmentSize: 64 << 20,
+		CommitWindow: 5 * time.Millisecond, FlushInterval: 2 * time.Second, CheckpointInterval: time.Minute,
+		RetentionAge: 168 * time.Hour, RetentionBytes: 2 << 30, MaxPendingBytes: 128 << 20,
 	}
 	if got != want {
 		t.Fatalf("got  %+v\nwant %+v", got, want)
@@ -54,7 +65,6 @@ func TestInvalidValuesAreErrorsNotSilentDefaults(t *testing.T) {
 		"LLOGGO_MAX_FRAME=10",
 		"LLOGGO_MAX_FRAME=-1",
 		"LLOGGO_MAX_FRAME=99999999999",
-		"LLOGGO_SUBSCRIBER_BUFFER=0",
 		"LLOGGO_READ_BUFFER=1",
 		"LLOGGO_IDLE_TIMEOUT=soon",
 		"LLOGGO_IDLE_TIMEOUT=-1s",
@@ -63,6 +73,18 @@ func TestInvalidValuesAreErrorsNotSilentDefaults(t *testing.T) {
 		"LLOGGO_LOG_LEVEL=loud",
 		"LLOGGO_ADMIN_ADDR=nope",
 		"LLOGGO_PPROF=maybe",
+		"LLOGGO_DATA_DIR=",
+		"LLOGGO_SEGMENT_SIZE=1Ki",
+		"LLOGGO_SEGMENT_SIZE=lots",
+		"LLOGGO_SEGMENT_SIZE=-5Mi",
+		"LLOGGO_JOURNAL_SEGMENT_SIZE=10",
+		"LLOGGO_COMMIT_WINDOW=5s",
+		"LLOGGO_COMMIT_WINDOW=-1ms",
+		"LLOGGO_FLUSH_INTERVAL=1ms",
+		"LLOGGO_CHECKPOINT_INTERVAL=48h",
+		"LLOGGO_RETENTION_AGE=-1h",
+		"LLOGGO_RETENTION_BYTES=x",
+		"LLOGGO_MAX_PENDING_BYTES=1",
 	}
 	for _, kv := range bad {
 		_, _, err := FromEnviron(Default(), []string{kv})
@@ -148,9 +170,12 @@ func TestOptionsTableIsConsistent(t *testing.T) {
 // proves that get and set agree and that rendered manifests are loadable.
 func TestEnvRoundTrip(t *testing.T) {
 	cfgs := []Config{Default(), {
-		Addr: "127.0.0.1:1", MaxFrame: 2048, SubscriberBuffer: 3, ReadBuffer: 600,
+		Addr: "127.0.0.1:1", MaxFrame: 2048, ReadBuffer: 600,
 		IdleTimeout: 90 * time.Second, WriteTimeout: 1500 * time.Millisecond,
 		ShutdownGrace: 0, LogLevel: slog.LevelError, AdminAddr: "", Pprof: true,
+		DataDir: "/d", SegmentSize: 65536, JournalSegmentSize: 1 << 20, CommitWindow: 0,
+		FlushInterval: 10 * time.Millisecond, CheckpointInterval: 100 * time.Millisecond,
+		RetentionAge: time.Hour, RetentionBytes: 0, MaxPendingBytes: 1 << 20,
 	}}
 	for _, in := range cfgs {
 		var environ []string
@@ -174,5 +199,34 @@ func TestLogValueListsEveryOption(t *testing.T) {
 	v := Default().LogValue().Group()
 	if len(v) != len(Options) {
 		t.Fatalf("%d attrs for %d options", len(v), len(Options))
+	}
+}
+
+func TestParseBytes(t *testing.T) {
+	for in, want := range map[string]int64{
+		"0": 0, "1048576": 1 << 20, "8Mi": 8 << 20, "8MiB": 8 << 20, "8MB": 8 << 20, "8M": 8 << 20,
+		"512Ki": 512 << 10, "512KiB": 512 << 10, "1Gi": 1 << 30, "1G": 1 << 30, "100B": 100, " 2 Mi ": 2 << 20,
+	} {
+		if got, err := parseBytes(in); err != nil || got != want {
+			t.Errorf("%q: got %d, %v want %d", in, got, err, want)
+		}
+	}
+	for _, in := range []string{"", "Mi", "-1", "-1Mi", "1.5Gi", "ten", "9999999999999Gi", "1Ti"} {
+		if got, err := parseBytes(in); err == nil {
+			t.Errorf("%q accepted as %d", in, got)
+		}
+	}
+}
+
+func TestStorageOptionsMapping(t *testing.T) {
+	c := Default()
+	c.CommitWindow = 0
+	o := c.StorageOptions(nil)
+	if o.CommitWindow >= 0 || o.Dir != c.DataDir || o.MaxRecordBytes < c.MaxFrame {
+		t.Fatalf("unexpected options: %+v", o)
+	}
+	c.CommitWindow = 7 * time.Millisecond
+	if got := c.StorageOptions(nil).CommitWindow; got != 7*time.Millisecond {
+		t.Fatalf("window = %v", got)
 	}
 }
