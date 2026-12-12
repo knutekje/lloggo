@@ -1,0 +1,50 @@
+name: ci
+on:
+  push:
+  pull_request:
+  schedule:
+    - cron: "0 3 * * *" # nightly: long fuzz + load test
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with: { go-version-file: go.mod }
+      - name: Format, vet, staticcheck
+        run: make lint
+      - name: Tests (race detector)
+        run: make race
+      - name: Coverage floors
+        run: make cover
+      - name: Short fuzz
+        run: make fuzz
+
+  image:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build image
+        run: docker build -t lloggo:ci .
+      - name: Smoke test (no args, no config, nothing but the binary)
+        run: |
+          docker run -d --name lloggo -p 6020:6020 -p 9090:9090 lloggo:ci
+          for i in $(seq 20); do curl -sf localhost:9090/readyz && break; sleep 0.5; done
+          curl -sf localhost:9090/metrics | grep -q '^lloggo_connections 0'
+          sleep 12
+          test "$(docker inspect -f '{{.State.Health.Status}}' lloggo)" = healthy
+          test "$(docker export lloggo | tar -t | grep -vE '^(dev|proc|sys|etc)/|^\.dockerenv$' | tr '\n' ' ')" = "lloggo "
+          docker stop -t 5 lloggo
+      - name: Image has no shell
+        run: "! docker run --rm --entrypoint sh lloggo:ci -c true"
+
+  load:
+    # Resource-budget benchmark: 2000 topics x 1 msg/s, <= 2 GB RAM and ~1 GHz CPU.
+    if: github.event_name == 'schedule' || contains(github.event.head_commit.message, '[load]')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with: { go-version-file: go.mod }
+      - run: ulimit -n 65536 && scripts/loadtest.sh 120s
