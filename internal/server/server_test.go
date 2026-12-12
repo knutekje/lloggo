@@ -16,6 +16,7 @@ import (
 
 	"github.com/knutekje/lloggo/internal/protocol"
 	"github.com/knutekje/lloggo/internal/server"
+	"github.com/knutekje/lloggo/internal/storage"
 	"github.com/knutekje/lloggo/internal/testutil"
 )
 
@@ -328,17 +329,194 @@ func TestEveryRequestCommandIsHandled(t *testing.T) {
 	}
 }
 
-func TestReplayModesNotYetSupported(t *testing.T) {
+func TestReplayFromEarliestOffsetAndTime(t *testing.T) {
 	env := testutil.StartServer(t, server.Config{})
-	c := testutil.Dial(t, env.Addr)
-	for _, mode := range []protocol.StartMode{protocol.StartEarliest, protocol.StartOffset} {
-		f := c.Call(protocol.CmdSubscribe, sub(t, "t", mode))
-		if code := testutil.ErrCodeOf(t, f); code != protocol.ErrCodeUnsupported {
-			t.Errorf("mode %d: code %v", mode, code)
+	p := testutil.Dial(t, env.Addr)
+	t0 := time.Now().UnixNano()
+	for i := 0; i < 20; i++ {
+		p.Publish("t", []byte(fmt.Sprintf("m%d", i)))
+		if i == 9 {
+			time.Sleep(5 * time.Millisecond)
+			t0 = time.Now().UnixNano() // records 10.. are ingested at or after t0
+			time.Sleep(5 * time.Millisecond)
 		}
 	}
+	read := func(c *testutil.Client, n int) []string {
+		var out []string
+		for len(out) < n {
+			_, m := c.RecvMessage()
+			out = append(out, string(m.Payload))
+		}
+		return out
+	}
+
+	c := testutil.Dial(t, env.Addr)
+	id, reply := c.SubscribeFrom("t", protocol.StartEarliest, 0)
+	var ack protocol.SubscribeAckBody
+	if reply.Cmd != protocol.CmdOK || ack.Unmarshal(reply.Body) != nil || ack.Offset != 0 {
+		t.Fatalf("earliest: %s", testutil.Describe(reply))
+	}
+	if got := read(c, 20); got[0] != "m0" || got[19] != "m19" {
+		t.Fatalf("earliest replay: %v", got)
+	}
+	// ...and it keeps following the live end afterwards, with the same id.
+	p.Publish("t", []byte("live"))
+	if mid, m := c.RecvMessage(); mid != id || string(m.Payload) != "live" || m.Offset != 20 {
+		t.Fatalf("live after replay: id=%d %+v", mid, m)
+	}
+
+	c2 := testutil.Dial(t, env.Addr)
+	_, reply = c2.SubscribeFrom("t", protocol.StartOffset, 15)
+	if reply.Cmd != protocol.CmdOK || ack.Unmarshal(reply.Body) != nil || ack.Offset != 15 {
+		t.Fatalf("offset: %s", testutil.Describe(reply))
+	}
+	if got := read(c2, 6); got[0] != "m15" || got[5] != "live" {
+		t.Fatalf("offset replay: %v", got)
+	}
+
+	c3 := testutil.Dial(t, env.Addr)
+	_, reply = c3.SubscribeFrom("t", protocol.StartTime, uint64(t0))
+	if reply.Cmd != protocol.CmdOK || ack.Unmarshal(reply.Body) != nil || ack.Offset != 10 {
+		t.Fatalf("time: %s (start %d)", testutil.Describe(reply), ack.Offset)
+	}
+	if got := read(c3, 1); got[0] != "m10" {
+		t.Fatalf("time replay: %v", got)
+	}
+
+	// Latest reports the live end as its start offset.
+	c4 := testutil.Dial(t, env.Addr)
+	_, reply = c4.SubscribeFrom("t", protocol.StartLatest, 0)
+	if ack.Unmarshal(reply.Body) != nil || ack.Offset != 21 {
+		t.Fatalf("latest start %d", ack.Offset)
+	}
+}
+
+func TestReplayOutOfRangeIsAnErrorAndConnectionSurvives(t *testing.T) {
+	env := testutil.StartServer(t, server.Config{})
+	c := testutil.Dial(t, env.Addr)
+	c.Publish("t", []byte("x"))
+	_, reply := c.SubscribeFrom("t", protocol.StartOffset, 99)
+	if code := testutil.ErrCodeOf(t, reply); code != protocol.ErrCodeOutOfRange {
+		t.Fatalf("code %v", code)
+	}
+	_, reply = c.SubscribeFrom("never", protocol.StartOffset, 5)
+	if code := testutil.ErrCodeOf(t, reply); code != protocol.ErrCodeOutOfRange {
+		t.Fatalf("unknown topic: code %v", code)
+	}
 	if env.Broker.SubscriberCount("t") != 0 {
-		t.Error("rejected subscribe left a subscription behind")
+		t.Fatal("rejected subscribe left a subscription behind")
+	}
+	c.Publish("t", nil) // still usable
+}
+
+func TestHeadersAndTimestampTravelEndToEnd(t *testing.T) {
+	env := testutil.StartServer(t, server.Config{})
+	s, p := testutil.Dial(t, env.Addr), testutil.Dial(t, env.Addr)
+	s.Subscribe("t")
+	before := time.Now().UnixNano()
+	p.PublishH("t", protocol.Headers{ContentType: "application/json", SourceTime: 1700000000123456789}, []byte(`{"temp":21.5}`))
+	p.Publish("t", []byte("plain"))
+
+	_, m := s.RecvMessage()
+	if m.Headers.ContentType != "application/json" || m.Headers.SourceTime != 1700000000123456789 || string(m.Payload) != `{"temp":21.5}` {
+		t.Fatalf("%+v", m)
+	}
+	if m.Timestamp < before || m.Timestamp > time.Now().UnixNano() {
+		t.Fatalf("ingest timestamp %d", m.Timestamp)
+	}
+	_, m2 := s.RecvMessage()
+	if m2.Headers != (protocol.Headers{}) || m2.Timestamp < m.Timestamp {
+		t.Fatalf("%+v", m2)
+	}
+}
+
+func TestOversizedHeaderRejected(t *testing.T) {
+	env := testutil.StartServer(t, server.Config{})
+	c := testutil.Dial(t, env.Addr)
+	body, _ := protocol.PublishBody{Topic: "t", Headers: protocol.Headers{ContentType: string(bytes.Repeat([]byte("x"), 500))}}.Marshal()
+	if code := testutil.ErrCodeOf(t, c.Call(protocol.CmdPublish, body)); code != protocol.ErrCodeMalformed {
+		t.Fatalf("code %v", code)
+	}
+	c.Publish("t", nil)
+}
+
+// A client that does not read for a while falls behind in the log, loses
+// nothing, and catches up in order once it reads again.
+func TestLaggingSubscriberCatchesUp(t *testing.T) {
+	env := testutil.StartServer(t, server.Config{})
+	s, p := testutil.Dial(t, env.Addr), testutil.Dial(t, env.Addr)
+	s.Subscribe("t")
+	const n = 1500
+	for i := 0; i < n; i++ {
+		p.Publish("t", []byte(fmt.Sprintf("message-%d", i)))
+	}
+	for i := 0; i < n; i++ {
+		_, m := s.RecvMessage()
+		if m.Offset != uint64(i) || string(m.Payload) != fmt.Sprintf("message-%d", i) {
+			t.Fatalf("position %d: %+v", i, m)
+		}
+	}
+}
+
+// Everything the server acknowledged must be there after a restart, and after
+// a power cut that loses all unsynced data.
+func TestPublishedMessagesSurviveRestartAndCrash(t *testing.T) {
+	fsys := storage.NewMemFS()
+	mod := func(fs storage.FS) func(*storage.Options) {
+		return func(o *storage.Options) { o.FS = fs }
+	}
+	env1 := testutil.StartServerWith(t, server.Config{}, mod(fsys))
+	p := testutil.Dial(t, env1.Addr)
+	for i := 0; i < 30; i++ {
+		p.Publish("a", []byte(fmt.Sprintf("a%d", i)))
+		p.PublishH("b/c", protocol.Headers{ContentType: "text/plain"}, []byte(fmt.Sprintf("b%d", i)))
+	}
+	crashed := fsys.Crash() // power cut while the server is still running
+	env1.Stop()             // graceful restart of the same data
+	for name, fs := range map[string]storage.FS{"after power cut": crashed, "after clean restart": fsys} {
+		env := testutil.StartServerWith(t, server.Config{}, mod(fs))
+		c := testutil.Dial(t, env.Addr)
+		c.SubscribeFrom("a", protocol.StartEarliest, 0)
+		c.SubscribeFrom("b/c", protocol.StartEarliest, 0)
+		seen := map[string]int{}
+		for i := 0; i < 60; i++ {
+			_, m := c.RecvMessage()
+			want := fmt.Sprintf("%s%d", map[string]string{"a": "a", "b/c": "b"}[m.Topic], seen[m.Topic])
+			if string(m.Payload) != want || m.Offset != uint64(seen[m.Topic]) {
+				t.Fatalf("%s: topic %s offset %d payload %q, want %q", name, m.Topic, m.Offset, m.Payload, want)
+			}
+			if m.Topic == "b/c" && m.Headers.ContentType != "text/plain" {
+				t.Fatalf("%s: headers lost: %+v", name, m.Headers)
+			}
+			seen[m.Topic]++
+		}
+		if off := c.Publish("a", []byte("after")); off != 30 {
+			t.Fatalf("%s: offsets must continue, got %d", name, off)
+		}
+		env.Stop()
+	}
+}
+
+func TestStorageFailureIsReportedAsUnavailable(t *testing.T) {
+	ffs := &storage.FaultFS{FS: storage.NewMemFS()}
+	env := testutil.StartServerWith(t, server.Config{}, func(o *storage.Options) { o.FS = ffs })
+	c := testutil.Dial(t, env.Addr)
+	c.Publish("t", []byte("ok"))
+	ffs.SetHook(func(op, path string) error {
+		if op == "sync" {
+			return errors.New("disk failure")
+		}
+		return nil
+	})
+	f := c.Call(protocol.CmdPublish, pubBody(t, "t", []byte("lost")))
+	if code := testutil.ErrCodeOf(t, f); code != protocol.ErrCodeUnavailable {
+		t.Fatalf("code %v", code)
+	}
+	// Existing data stays readable and the connection stays up.
+	r := testutil.Dial(t, env.Addr)
+	r.SubscribeFrom("t", protocol.StartEarliest, 0)
+	if _, m := r.RecvMessage(); string(m.Payload) != "ok" {
+		t.Fatalf("%+v", m)
 	}
 }
 
@@ -366,8 +544,8 @@ func TestFrameAtMaxSizeAccepted(t *testing.T) {
 	env := testutil.StartServer(t, server.Config{MaxFrameSize: max})
 	c := testutil.Dial(t, env.Addr)
 	topic := "t"
-	payload := make([]byte, max-protocol.HeaderSize-2-len(topic))
-	c.Publish(topic, payload) // frame length == max exactly
+	payload := make([]byte, max-protocol.HeaderSize-2-len(topic)-1) // 1 = headers flags byte
+	c.Publish(topic, payload)                                       // frame length == max exactly
 }
 
 func TestTooShortFrameGetsErrorThenDisconnect(t *testing.T) {
@@ -434,42 +612,8 @@ func TestIdleTimeoutDisconnects(t *testing.T) {
 	}
 }
 
-func TestSlowConsumerGetsErrPush(t *testing.T) {
-	env := testutil.StartServer(t, server.Config{SubscriberBuffer: 1})
-	c := testutil.Dial(t, env.Addr)
-	subID := c.Subscribe("t")
-
-	// Publish in-process, faster than the forwarder can write to the socket,
-	// until the broker drops the subscriber.
-	for i := 0; env.Broker.SubscriberCount("t") > 0; i++ {
-		if i > 1_000_000 {
-			t.Fatal("subscriber was never dropped")
-		}
-		env.Broker.Publish("t", []byte("x"))
-	}
-
-	for {
-		f, ok := c.Recv(2 * time.Second)
-		if !ok {
-			t.Fatal("no ERR push for dropped subscription")
-		}
-		if f.Cmd == protocol.CmdMessage {
-			continue
-		}
-		if code := testutil.ErrCodeOf(t, f); code != protocol.ErrCodeSlowConsumer || f.ID != subID {
-			t.Fatalf("got %s, want slow_consumer for id %d", testutil.Describe(f), subID)
-		}
-		break
-	}
-	// The connection is still usable and the topic can be resubscribed.
-	c.Subscribe("t")
-}
-
 func TestStalledClientIsDisconnectedAndPublisherUnaffected(t *testing.T) {
-	env := testutil.StartServer(t, server.Config{
-		SubscriberBuffer: 2,
-		WriteTimeout:     200 * time.Millisecond,
-	})
+	env := testutil.StartServer(t, server.Config{WriteTimeout: 200 * time.Millisecond})
 	stalled := testutil.Dial(t, env.Addr) // subscribes, then never reads
 	stalled.Subscribe("t")
 	pub := testutil.Dial(t, env.Addr)
@@ -610,5 +754,56 @@ func TestClientHalfClosedMidFrame(t *testing.T) {
 	eventually(t, "partial-frame client reaped", func() bool { return env.Server.ConnCount() == 0 })
 	if env.Broker.TopicCount() != 0 {
 		t.Fatal("truncated publish was applied")
+	}
+}
+
+func TestRecordTooLargeForStorageIsRejected(t *testing.T) {
+	env := testutil.StartServerWith(t, server.Config{}, func(o *storage.Options) { o.MaxRecordBytes = 2000 })
+	c := testutil.Dial(t, env.Addr)
+	f := c.Call(protocol.CmdPublish, pubBody(t, "t", make([]byte, 5000)))
+	if code := testutil.ErrCodeOf(t, f); code != protocol.ErrCodeFrameTooLarge {
+		t.Fatalf("code %v", code)
+	}
+	c.Publish("t", []byte("small is fine"))
+}
+
+func TestServerStatsCountTrafficByCommandAndError(t *testing.T) {
+	env := testutil.StartServer(t, server.Config{})
+	c := testutil.Dial(t, env.Addr)
+	c.Publish("t", nil)
+	c.Publish("t", nil)
+	c.Call(protocol.CmdPing, nil)
+	c.Call(protocol.Command(0x55), nil)
+	c.Call(protocol.CmdPublish, []byte{0})
+	st := env.Server.Stats()
+	if st.Connections != 1 || st.ConnectionsTotal != 1 {
+		t.Fatalf("%+v", st)
+	}
+	if st.Frames[protocol.CmdPublish] != 3 || st.Frames[protocol.CmdPing] != 1 || st.Frames[protocol.Command(0x55)] != 1 {
+		t.Fatalf("frames %v", st.Frames)
+	}
+	if st.Errors[protocol.ErrCodeUnsupported] != 1 || st.Errors[protocol.ErrCodeMalformed] != 1 {
+		t.Fatalf("errors %v", st.Errors)
+	}
+}
+
+func TestSubscriberToldWhenBrokerShutsDownMidReplay(t *testing.T) {
+	env := testutil.StartServer(t, server.Config{})
+	c := testutil.Dial(t, env.Addr)
+	p := testutil.Dial(t, env.Addr)
+	for i := 0; i < 5; i++ {
+		p.Publish("t", []byte("x"))
+	}
+	id, _ := c.SubscribeFrom("t", protocol.StartEarliest, 0)
+	for i := 0; i < 5; i++ {
+		c.RecvMessage()
+	}
+	env.Broker.Close()
+	f, ok := c.Recv(2 * time.Second)
+	if !ok {
+		t.Fatal("no shutdown notice")
+	}
+	if code := testutil.ErrCodeOf(t, f); code != protocol.ErrCodeShuttingDown || f.ID != id {
+		t.Fatalf("%s", testutil.Describe(f))
 	}
 }

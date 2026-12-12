@@ -30,7 +30,7 @@ func get(t *testing.T, h http.Handler, method, path string) (int, string) {
 
 func newAdmin(t *testing.T, pprof bool) (*admin.Admin, *testutil.Env) {
 	env := testutil.StartServer(t, server.Config{})
-	return admin.New(metrics.NewRegistry(env.Broker, env.Server), pprof), env
+	return admin.New(metrics.NewRegistry(env.Broker, env.Server, env.Store), pprof), env
 }
 
 func TestLivenessAlwaysOK(t *testing.T) {

@@ -8,44 +8,78 @@ import (
 	"context"
 	"fmt"
 	"net"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/knutekje/lloggo/internal/broker"
 	"github.com/knutekje/lloggo/internal/protocol"
 	"github.com/knutekje/lloggo/internal/server"
+	"github.com/knutekje/lloggo/internal/storage"
 )
 
 // Env is a running in-process server on a loopback port.
 type Env struct {
 	Addr   string
+	Store  *storage.Store
 	Broker *broker.Broker
 	Server *server.Server
+	// Stop shuts everything down gracefully (store flushed and closed). It is
+	// idempotent and also runs at test cleanup.
+	Stop func()
 }
 
-// StartServer starts a server and shuts it down when the test ends.
+// StartServer starts a server on an in-memory filesystem and shuts it down
+// when the test ends.
 func StartServer(t testing.TB, cfg server.Config) *Env {
+	t.Helper()
+	return StartServerWith(t, cfg, nil)
+}
+
+// StartServerWith is StartServer with a hook to adjust the storage options
+// (for instance to inject a faulty filesystem).
+func StartServerWith(t testing.TB, cfg server.Config, mod func(*storage.Options)) *Env {
 	t.Helper()
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
-	b := broker.New()
+	so := storage.Options{
+		FS: storage.NewMemFS(), Dir: "/data",
+		CommitWindow:  -1, // every publish is its own batch: deterministic and fast on MemFS
+		FlushInterval: 20 * time.Millisecond, CheckpointInterval: 100 * time.Millisecond,
+	}
+	if mod != nil {
+		mod(&so)
+	}
+	store, err := storage.Open(so)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b := broker.New(store)
 	s := server.New(b, cfg, nil)
 	serveErr := make(chan error, 1)
 	go func() { serveErr <- s.Serve(ln) }()
-	t.Cleanup(func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		if err := s.Shutdown(ctx); err != nil {
-			t.Errorf("shutdown: %v", err)
-		}
-		if err := <-serveErr; err != nil {
-			t.Errorf("serve: %v", err)
-		}
-		b.Close()
-	})
-	return &Env{Addr: ln.Addr().String(), Broker: b, Server: s}
+	var once sync.Once
+	stop := func() {
+		once.Do(func() {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			if err := s.Shutdown(ctx); err != nil {
+				t.Errorf("shutdown: %v", err)
+			}
+			if err := <-serveErr; err != nil {
+				t.Errorf("serve: %v", err)
+			}
+			b.Close()
+			// A store that was deliberately failed reports that on Close.
+			if err := store.Close(); err != nil && !store.Stats().Failed {
+				t.Errorf("store close: %v", err)
+			}
+		})
+	}
+	t.Cleanup(stop)
+	return &Env{Addr: ln.Addr().String(), Store: store, Broker: b, Server: s, Stop: stop}
 }
 
 // Client is a minimal synchronous client. It is not safe for concurrent use.
@@ -135,6 +169,36 @@ func (c *Client) Publish(topic string, payload []byte) uint64 {
 		c.t.Fatal(err)
 	}
 	return ack.Offset
+}
+
+// PublishH publishes with headers and returns the assigned offset.
+func (c *Client) PublishH(topic string, h protocol.Headers, payload []byte) uint64 {
+	c.t.Helper()
+	body, err := protocol.PublishBody{Topic: topic, Headers: h, Payload: payload}.Marshal()
+	if err != nil {
+		c.t.Fatal(err)
+	}
+	f := c.Call(protocol.CmdPublish, body)
+	if f.Cmd != protocol.CmdOK {
+		c.t.Fatalf("publish %q: %s", topic, Describe(f))
+	}
+	var ack protocol.PublishAckBody
+	if err := ack.Unmarshal(f.Body); err != nil {
+		c.t.Fatal(err)
+	}
+	return ack.Offset
+}
+
+// SubscribeFrom subscribes at a position and returns the request id and the
+// raw reply (OK or ERR) so tests can check both outcomes.
+func (c *Client) SubscribeFrom(topic string, mode protocol.StartMode, value uint64) (uint32, protocol.Frame) {
+	c.t.Helper()
+	body, err := protocol.SubscribeBody{Topic: topic, Start: mode, Offset: value}.Marshal()
+	if err != nil {
+		c.t.Fatal(err)
+	}
+	id := c.Send(protocol.CmdSubscribe, body)
+	return id, c.WaitFor(id)
 }
 
 // Subscribe subscribes live and returns the request id (stamped on MESSAGEs).

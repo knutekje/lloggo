@@ -27,6 +27,12 @@ const (
 	ErrCodeFrameTooLarge     ErrCode = 7
 	ErrCodeInternal          ErrCode = 8
 	ErrCodeShuttingDown      ErrCode = 9
+	// ErrCodeOutOfRange: the requested offset or time is before the oldest
+	// retained record or after the end of the topic.
+	ErrCodeOutOfRange ErrCode = 10
+	// ErrCodeUnavailable: the server cannot accept the request right now
+	// (storage failure or backpressure). Retry later.
+	ErrCodeUnavailable ErrCode = 11
 )
 
 func (c ErrCode) String() string {
@@ -49,21 +55,85 @@ func (c ErrCode) String() string {
 		return "internal"
 	case ErrCodeShuttingDown:
 		return "shutting_down"
+	case ErrCodeOutOfRange:
+		return "out_of_range"
+	case ErrCodeUnavailable:
+		return "unavailable"
 	default:
 		return fmt.Sprintf("code(%d)", uint16(c))
 	}
 }
 
-// StartMode says where a subscription begins in the topic's log. Only
-// StartLatest is served until storage lands (milestone M2/M4); the other
-// modes are part of the wire format so clients do not need to change later.
+// StartMode says where a subscription begins in the topic's log.
 type StartMode uint8
 
 const (
-	StartLatest   StartMode = 0
-	StartEarliest StartMode = 1
-	StartOffset   StartMode = 2
+	StartLatest   StartMode = 0 // only messages published after subscribing
+	StartEarliest StartMode = 1 // oldest retained message
+	StartOffset   StartMode = 2 // SubscribeBody.Offset is a message offset
+	StartTime     StartMode = 3 // SubscribeBody.Offset is unix nanoseconds: first message at or after it
 )
+
+// Headers are optional per-message metadata carried on PUBLISH and MESSAGE.
+// On the wire: a flags byte (bit 0 content type, bit 1 source time) followed
+// by the fields whose flag is set. Unknown flag bits are rejected.
+type Headers struct {
+	ContentType string // e.g. "application/json"
+	SourceTime  int64  // when the value was measured at the source, unix ns; 0 = unset
+}
+
+const (
+	hdrContentType = 1 << 0
+	hdrSourceTime  = 1 << 1
+	hdrKnown       = hdrContentType | hdrSourceTime
+)
+
+func appendHeaders(dst []byte, h Headers) ([]byte, error) {
+	var flags byte
+	if h.ContentType != "" {
+		flags |= hdrContentType
+	}
+	if h.SourceTime != 0 {
+		flags |= hdrSourceTime
+	}
+	dst = append(dst, flags)
+	var err error
+	if flags&hdrContentType != 0 {
+		if dst, err = appendString(dst, h.ContentType); err != nil {
+			return dst, err
+		}
+	}
+	if flags&hdrSourceTime != 0 {
+		dst = binary.BigEndian.AppendUint64(dst, uint64(h.SourceTime))
+	}
+	return dst, nil
+}
+
+func readHeaders(b []byte) (Headers, []byte, error) {
+	var h Headers
+	if len(b) < 1 {
+		return h, nil, ErrMalformed
+	}
+	flags := b[0]
+	b = b[1:]
+	if flags&^hdrKnown != 0 {
+		return h, nil, ErrMalformed
+	}
+	var err error
+	if flags&hdrContentType != 0 {
+		if h.ContentType, b, err = readString(b); err != nil {
+			return h, nil, err
+		}
+	}
+	if flags&hdrSourceTime != 0 {
+		if len(b) < 8 {
+			return h, nil, ErrMalformed
+		}
+		h.SourceTime = int64(binary.BigEndian.Uint64(b))
+		b = b[8:]
+	}
+	return h, b, nil
+}
 
 func appendString(dst []byte, s string) ([]byte, error) {
 	if len(s) > math.MaxUint16 {
@@ -86,15 +156,20 @@ func readString(b []byte) (string, []byte, error) {
 	return string(b[:n]), b[n:], nil
 }
 
-// PublishBody is the body of a PUBLISH request: topic string, then payload.
+// PublishBody is the body of a PUBLISH request: topic string, headers, then
+// payload.
 type PublishBody struct {
 	Topic   string
+	Headers Headers
 	Payload []byte
 }
 
 func (p PublishBody) Marshal() ([]byte, error) {
-	b, err := appendString(make([]byte, 0, 2+len(p.Topic)+len(p.Payload)), p.Topic)
+	b, err := appendString(make([]byte, 0, 3+len(p.Topic)+len(p.Payload)), p.Topic)
 	if err != nil {
+		return nil, err
+	}
+	if b, err = appendHeaders(b, p.Headers); err != nil {
 		return nil, err
 	}
 	return append(b, p.Payload...), nil
@@ -106,7 +181,11 @@ func (p *PublishBody) Unmarshal(b []byte) error {
 	if err != nil {
 		return err
 	}
-	p.Topic, p.Payload = topic, rest
+	h, rest, err := readHeaders(rest)
+	if err != nil {
+		return err
+	}
+	p.Topic, p.Headers, p.Payload = topic, h, rest
 	return nil
 }
 
@@ -132,7 +211,7 @@ func (s *SubscribeBody) Unmarshal(b []byte) error {
 	if err != nil {
 		return err
 	}
-	if len(rest) != 9 || StartMode(rest[0]) > StartOffset {
+	if len(rest) != 9 || StartMode(rest[0]) > StartTime {
 		return ErrMalformed
 	}
 	s.Topic = topic
@@ -180,6 +259,24 @@ func (a *PublishAckBody) Unmarshal(b []byte) error {
 	return nil
 }
 
+// SubscribeAckBody is the body of the OK reply to SUBSCRIBE: the offset of the
+// first message the subscription will deliver (the resolved start position).
+type SubscribeAckBody struct {
+	Offset uint64
+}
+
+func (a SubscribeAckBody) Marshal() []byte {
+	return binary.BigEndian.AppendUint64(make([]byte, 0, 8), a.Offset)
+}
+
+func (a *SubscribeAckBody) Unmarshal(b []byte) error {
+	if len(b) != 8 {
+		return ErrMalformed
+	}
+	a.Offset = binary.BigEndian.Uint64(b)
+	return nil
+}
+
 // ErrBody is the body of an ERR frame: code (u16) followed by a free-form
 // human readable message that runs to the end of the frame.
 type ErrBody struct {
@@ -201,21 +298,28 @@ func (e *ErrBody) Unmarshal(b []byte) error {
 	return nil
 }
 
-// MessageBody is the body of a MESSAGE push: topic string, offset (u64), then
+// MessageBody is the body of a MESSAGE push: topic string, offset (u64),
+// ingest timestamp (i64 unix ns, assigned by the server), headers, then
 // payload. The frame id equals the id of the SUBSCRIBE request that created
 // the subscription.
 type MessageBody struct {
-	Topic   string
-	Offset  uint64
-	Payload []byte
+	Topic     string
+	Offset    uint64
+	Timestamp int64
+	Headers   Headers
+	Payload   []byte
 }
 
 func (m MessageBody) Marshal() ([]byte, error) {
-	b, err := appendString(make([]byte, 0, 2+len(m.Topic)+8+len(m.Payload)), m.Topic)
+	b, err := appendString(make([]byte, 0, 2+len(m.Topic)+17+len(m.Payload)), m.Topic)
 	if err != nil {
 		return nil, err
 	}
 	b = binary.BigEndian.AppendUint64(b, m.Offset)
+	b = binary.BigEndian.AppendUint64(b, uint64(m.Timestamp))
+	if b, err = appendHeaders(b, m.Headers); err != nil {
+		return nil, err
+	}
 	return append(b, m.Payload...), nil
 }
 
@@ -225,11 +329,15 @@ func (m *MessageBody) Unmarshal(b []byte) error {
 	if err != nil {
 		return err
 	}
-	if len(rest) < 8 {
+	if len(rest) < 16 {
 		return ErrMalformed
 	}
-	m.Topic = topic
-	m.Offset = binary.BigEndian.Uint64(rest)
-	m.Payload = rest[8:]
+	off := binary.BigEndian.Uint64(rest)
+	ts := int64(binary.BigEndian.Uint64(rest[8:]))
+	h, rest, err := readHeaders(rest[16:])
+	if err != nil {
+		return err
+	}
+	m.Topic, m.Offset, m.Timestamp, m.Headers, m.Payload = topic, off, ts, h, rest
 	return nil
 }

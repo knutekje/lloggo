@@ -23,6 +23,7 @@ import (
 	"github.com/knutekje/lloggo/internal/broker"
 	"github.com/knutekje/lloggo/internal/protocol"
 	"github.com/knutekje/lloggo/internal/server"
+	"github.com/knutekje/lloggo/internal/storage"
 )
 
 // Namespace prefixes every metric name.
@@ -38,19 +39,39 @@ var (
 	descPublished   = prometheus.NewDesc(Namespace+"_messages_published_total", "Messages accepted from publishers.", nil, nil)
 	descPubBytes    = prometheus.NewDesc(Namespace+"_published_bytes_total", "Payload bytes accepted from publishers.", nil, nil)
 	descDelivered   = prometheus.NewDesc(Namespace+"_messages_delivered_total", "Messages queued to subscribers (one per subscriber per message).", nil, nil)
-	descSlowDrops   = prometheus.NewDesc(Namespace+"_slow_consumer_drops_total", "Subscriptions ended because the consumer could not keep up.", nil, nil)
+	descMaxLag      = prometheus.NewDesc(Namespace+"_subscription_lag_max_messages", "Messages the furthest-behind subscription still has to receive.", nil, nil)
+	descTotalLag    = prometheus.NewDesc(Namespace+"_subscription_lag_messages", "Messages all subscriptions together still have to receive.", nil, nil)
+
+	descAppends     = prometheus.NewDesc(Namespace+"_storage_appends_total", "Records made durable in the journal.", nil, nil)
+	descAppendBytes = prometheus.NewDesc(Namespace+"_storage_append_bytes_total", "Encoded record bytes made durable in the journal.", nil, nil)
+	descBatches     = prometheus.NewDesc(Namespace+"_storage_commit_batches_total", "Group-commit batches (one journal fsync each).", nil, nil)
+	descFsync       = prometheus.NewDesc(Namespace+"_storage_journal_fsync_seconds", "Journal fsync latency.", nil, nil)
+	descTopicSyncs  = prometheus.NewDesc(Namespace+"_storage_topic_fsyncs_total", "Topic file fsyncs done by checkpoints.", nil, nil)
+	descFlushed     = prometheus.NewDesc(Namespace+"_storage_flushed_records_total", "Records moved from the journal into topic files.", nil, nil)
+	descFlushErrs   = prometheus.NewDesc(Namespace+"_storage_flush_errors_total", "Failed background flushes.", nil, nil)
+	descCheckpoints = prometheus.NewDesc(Namespace+"_storage_checkpoints_total", "Completed checkpoints.", nil, nil)
+	descIndexErrs   = prometheus.NewDesc(Namespace+"_storage_index_errors_total", "Segment index files that could not be written.", nil, nil)
+	descPending     = prometheus.NewDesc(Namespace+"_storage_pending_bytes", "Committed bytes not yet written to topic files.", nil, nil)
+	descDisk        = prometheus.NewDesc(Namespace+"_storage_disk_bytes", "Bytes in topic segment files.", nil, nil)
+	descJournal     = prometheus.NewDesc(Namespace+"_storage_journal_bytes", "Bytes in journal files.", nil, nil)
+	descFailed      = prometheus.NewDesc(Namespace+"_storage_failed", "1 if storage hit an unrecoverable error and refuses writes until restart.", nil, nil)
 )
 
 // Collector exports broker and server statistics.
 type Collector struct {
-	b *broker.Broker
-	s *server.Server
+	b  *broker.Broker
+	s  *server.Server
+	st *storage.Store
 }
 
-func NewCollector(b *broker.Broker, s *server.Server) *Collector { return &Collector{b: b, s: s} }
+func NewCollector(b *broker.Broker, s *server.Server, st *storage.Store) *Collector {
+	return &Collector{b: b, s: s, st: st}
+}
 
 func (c *Collector) Describe(ch chan<- *prometheus.Desc) {
-	for _, d := range []*prometheus.Desc{descConnections, descAccepted, descFrames, descErrors, descTopics, descSubs, descPublished, descPubBytes, descDelivered, descSlowDrops} {
+	for _, d := range []*prometheus.Desc{descConnections, descAccepted, descFrames, descErrors, descTopics, descSubs, descPublished, descPubBytes, descDelivered, descMaxLag, descTotalLag,
+		descAppends, descAppendBytes, descBatches, descFsync, descTopicSyncs, descFlushed, descFlushErrs,
+		descCheckpoints, descIndexErrs, descPending, descDisk, descJournal, descFailed} {
 		ch <- d
 	}
 }
@@ -107,17 +128,44 @@ func (c *Collector) Collect(ch chan<- prometheus.Metric) {
 	counter(descPublished, float64(bs.Published))
 	counter(descPubBytes, float64(bs.PublishedBytes))
 	counter(descDelivered, float64(bs.Delivered))
-	counter(descSlowDrops, float64(bs.SlowDrops))
+	gauge(descMaxLag, float64(bs.MaxLag))
+	gauge(descTotalLag, float64(bs.TotalLag))
+
+	st := c.st.Stats()
+	counter(descAppends, float64(st.Appends))
+	counter(descAppendBytes, float64(st.AppendBytes))
+	counter(descBatches, float64(st.Batches))
+	counter(descTopicSyncs, float64(st.TopicFsyncs))
+	counter(descFlushed, float64(st.FlushedRecords))
+	counter(descFlushErrs, float64(st.FlushErrors))
+	counter(descCheckpoints, float64(st.Checkpoints))
+	counter(descIndexErrs, float64(st.IndexErrors))
+	gauge(descPending, float64(st.PendingBytes))
+	gauge(descDisk, float64(st.DiskBytes))
+	gauge(descJournal, float64(st.JournalBytes))
+	failed := 0.0
+	if st.Failed {
+		failed = 1
+	}
+	gauge(descFailed, failed)
+
+	buckets := make(map[float64]uint64, len(storage.FsyncBounds))
+	for i, bound := range storage.FsyncBounds {
+		if i < len(st.FsyncBuckets) {
+			buckets[bound] = st.FsyncBuckets[i]
+		}
+	}
+	ch <- prometheus.MustNewConstHistogram(descFsync, st.JournalFsyncs, st.FsyncSeconds, buckets)
 }
 
 // NewRegistry returns a registry holding the lloggo collector plus the Go
 // runtime and process collectors.
-func NewRegistry(b *broker.Broker, s *server.Server) *prometheus.Registry {
+func NewRegistry(b *broker.Broker, s *server.Server, st *storage.Store) *prometheus.Registry {
 	reg := prometheus.NewRegistry()
 	reg.MustRegister(
 		collectors.NewGoCollector(),
 		collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}),
-		NewCollector(b, s),
+		NewCollector(b, s, st),
 	)
 	return reg
 }

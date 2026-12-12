@@ -10,7 +10,8 @@ COPY go.mod go.sum ./
 RUN go mod download
 COPY . .
 RUN CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH \
-    go build -trimpath -ldflags="-s -w" -o /out/lloggo ./cmd/lloggo
+    go build -trimpath -ldflags="-s -w" -o /out/lloggo ./cmd/lloggo \
+ && mkdir /out/data
 
 # ---- runtime ---------------------------------------------------------------
 # Nothing but the static binary: no shell, no package manager, no config file.
@@ -18,6 +19,13 @@ RUN CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH \
 # every setting is an LLOGGO_* environment variable.
 FROM scratch
 COPY --from=build /out/lloggo /lloggo
+
+# Data directory, owned by the runtime user so a fresh named volume (or an
+# emptyDir) is writable without running as root. In Kubernetes mount the PVC
+# here and set fsGroup: 65532.
+COPY --from=build --chown=65532:65532 /out/data /data
+ENV LLOGGO_DATA_DIR=/data
+VOLUME /data
 
 # Unprivileged numeric user (scratch has no /etc/passwd to resolve names).
 USER 65532:65532
